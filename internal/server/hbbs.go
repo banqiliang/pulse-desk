@@ -227,8 +227,9 @@ func (h *HBBSServer) pickRelay(fallbackHost string) string {
 	h.relayMu.Lock()
 	defer h.relayMu.Unlock()
 	if len(h.cfg.RelayServers) == 0 {
-		if fallbackHost == "" {
-			return "127.0.0.1:21117"
+		ip := net.ParseIP(fallbackHost)
+		if ip == nil || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() {
+			return ":21117"
 		}
 		return net.JoinHostPort(fallbackHost, "21117")
 	}

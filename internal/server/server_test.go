@@ -331,3 +331,16 @@ func TestHBBRBlindRelayPairingAndKeyCheck(t *testing.T) {
 		t.Fatalf("expected RelayedBytes >= %d, got %d", len(payload), hbbr.RelayedBytes.Load())
 	}
 }
+
+func TestPickRelayCloudNAT(t *testing.T) {
+	srv := &HBBSServer{}
+	if got := srv.pickRelay("10.0.0.7"); got != ":21117" {
+		t.Fatalf("expected :21117 for private IP, got %q", got)
+	}
+	if got := srv.pickRelay("127.0.0.1"); got != ":21117" {
+		t.Fatalf("expected :21117 for loopback IP, got %q", got)
+	}
+	if got := srv.pickRelay("1.15.248.178"); got != "1.15.248.178:21117" {
+		t.Fatalf("expected 1.15.248.178:21117 for public IP, got %q", got)
+	}
+}

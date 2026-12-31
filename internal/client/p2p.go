@@ -45,7 +45,11 @@ func resolveRelayAddr(relayFromServer, configuredRelay, idServerHost string) str
 			h = relayFromServer
 			p = "21117"
 		}
-		if (h == "" || h == "0.0.0.0" || h == "::") && idServerHost != "" {
+		relayIP := net.ParseIP(h)
+		idIP := net.ParseIP(idServerHost)
+		idIsPublicOrHost := idServerHost != "" && (idIP == nil || (!idIP.IsPrivate() && !idIP.IsLoopback() && !idIP.IsUnspecified()))
+		relayIsUnusable := h == "" || h == "0.0.0.0" || h == "::" || (relayIP != nil && (relayIP.IsPrivate() || relayIP.IsLoopback() || relayIP.IsUnspecified()) && idIsPublicOrHost)
+		if relayIsUnusable && idServerHost != "" {
 			h = idServerHost
 		}
 		return net.JoinHostPort(h, p)

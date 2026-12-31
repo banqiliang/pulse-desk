@@ -395,3 +395,15 @@ func TestForcedRelayBlindnessAndWrongKeyRejection(t *testing.T) {
 		t.Fatalf("expected wrong server key client to fail rendezvous auth, ok=%v err=%q", ok, errMsg)
 	}
 }
+
+func TestResolveRelayAddrCloudNAT(t *testing.T) {
+	if got := resolveRelayAddr(":21117", "", "1.15.248.178"); got != "1.15.248.178:21117" {
+		t.Fatalf("expected 1.15.248.178:21117, got %q", got)
+	}
+	if got := resolveRelayAddr("10.0.0.7:21117", "", "1.15.248.178"); got != "1.15.248.178:21117" {
+		t.Fatalf("expected 1.15.248.178:21117, got %q", got)
+	}
+	if got := resolveRelayAddr("10.0.0.7:21117", "", "10.0.0.7"); got != "10.0.0.7:21117" {
+		t.Fatalf("expected 10.0.0.7:21117, got %q", got)
+	}
+}
