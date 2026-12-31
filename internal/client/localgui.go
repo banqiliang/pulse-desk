@@ -54,6 +54,7 @@ func StartLocalGUI(host *HostEngine, ctrl *ControllerManager, exitFn func()) (*L
 	mux.HandleFunc("/app.js", g.handleJS)
 	mux.HandleFunc("/local/icon.png", g.handleIcon)
 	mux.HandleFunc("/favicon.ico", g.handleIcon)
+	mux.HandleFunc("/manifest.webmanifest", g.handleManifest)
 
 	mux.HandleFunc("/local/status", g.withAuth(g.handleStatus))
 	mux.HandleFunc("/local/pass/refresh", g.withAuth(g.handlePassRefresh))
@@ -169,6 +170,29 @@ func (g *LocalGUI) handleIcon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	_, _ = w.Write(uiIconPNG)
+}
+
+func (g *LocalGUI) handleManifest(w http.ResponseWriter, r *http.Request) {
+	if !g.validHost(r) {
+		http.Error(w, "forbidden host", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"name":             "PulseDesk 远控",
+		"short_name":       "PulseDesk",
+		"display":          "standalone",
+		"background_color": "#0c1117",
+		"theme_color":      "#0c1117",
+		"icons": []map[string]any{
+			{
+				"src":   "/local/icon.png",
+				"sizes": "192x192",
+				"type":  "image/png",
+			},
+		},
+	})
 }
 
 func readJSONBody(r *http.Request, dst any) error {

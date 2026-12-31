@@ -15,7 +15,7 @@ func OpenAppWindow(targetURL string) {
 	}
 	for _, bin := range candidates {
 		if _, err := os.Stat(bin); err == nil {
-			cmd := exec.Command(bin, "--app="+targetURL, "--window-size=980,680")
+			cmd := exec.Command(bin, "--app="+targetURL, "--window-size=1140,780")
 			if cmd.Start() == nil {
 				return
 			}

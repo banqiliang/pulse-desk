@@ -128,6 +128,7 @@ Name=PulseDesk 远控
 Comment=自建 VPS 端到端加密远程桌面与端口隧道客户端
 Exec=./pulsedesk
 Icon=pulsedesk-icon.png
+StartupWMClass=pulsedesk
 Terminal=false
 Categories=Network;RemoteAccess;
 `;
