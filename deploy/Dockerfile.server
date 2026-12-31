@@ -1,0 +1,18 @@
+FROM golang:1.24-alpine AS builder
+WORKDIR /src
+COPY go.mod ./
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/pulsedesk-hbbs ./cmd/hbbs \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/pulsedesk-hbbr ./cmd/hbbr \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/pulsedesk-utils ./cmd/pulsedesk-utils
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=builder /out/pulsedesk-hbbs /usr/local/bin/pulsedesk-hbbs
+COPY --from=builder /out/pulsedesk-hbbr /usr/local/bin/pulsedesk-hbbr
+COPY --from=builder /out/pulsedesk-utils /usr/local/bin/pulsedesk-utils
+RUN mkdir -p /data
+WORKDIR /data
+VOLUME ["/data"]
+CMD ["pulsedesk-hbbs", "-k", "_", "-data", "/data"]

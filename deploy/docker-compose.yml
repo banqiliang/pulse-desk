@@ -1,0 +1,27 @@
+services:
+  hbbs:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    image: pulsedesk-server:latest
+    container_name: pulsedesk-hbbs
+    restart: unless-stopped
+    network_mode: host
+    command: ["pulsedesk-hbbs", "-k", "_", "-data", "/data", "-admin", "127.0.0.1:21114"]
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+
+  hbbr:
+    image: pulsedesk-server:latest
+    container_name: pulsedesk-hbbr
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - hbbs
+    command: ["pulsedesk-hbbr", "-k", "_", "-data", "/data", "-limit-mbps", "32", "-total-mbps", "256"]
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai

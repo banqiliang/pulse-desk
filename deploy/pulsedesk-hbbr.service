@@ -1,0 +1,20 @@
+[Unit]
+Description=PulseDesk Zero-Knowledge Blind Relay Server (hbbr)
+After=network-online.target pulsedesk-hbbs.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pulsedesk
+Group=pulsedesk
+WorkingDirectory=/var/lib/pulsedesk
+ExecStart=/usr/local/bin/pulsedesk-hbbr -k _ -data /var/lib/pulsedesk -limit-mbps 32 -total-mbps 256
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pulsedesk
+
+[Install]
+WantedBy=multi-user.target

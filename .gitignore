@@ -1,0 +1,7 @@
+/dist/
+/data/
+/tests/e2e/node_modules/
+/tests/e2e/*.png
+*.tmp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,942 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PulseDesk 远控 | 自建 VPS 端到端加密桌面</title>
+  <link rel="icon" type="image/png" href="/local/icon.png">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1117;
+      --bg-elev: #141b24;
+      --bg-card: #18212c;
+      --bg-input: #0f161e;
+      --border: #2a3747;
+      --border-strong: #3d5066;
+      --text: #edf2f7;
+      --text-muted: #b0bccd;
+      --text-dim: #8f9fb5;
+      --accent: #14b8a6;
+      --accent-hover: #2dd4bf;
+      --accent-ink: #03201c;
+      --accent-soft: #103234;
+      --danger: #dc2626;
+      --danger-hover: #ef4444;
+      --warn: #f59e0b;
+      --ok: #22c55e;
+      --radius: 10px;
+      --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .hidden { display: none !important; }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      min-height: 36px;
+      padding: 6px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      color: var(--text);
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color 0.12s ease, border-color 0.12s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: #202b38;
+      border-color: #4f6682;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 700;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: var(--danger-hover);
+      border-color: var(--danger-hover);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-muted);
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--bg-card);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .btn-sm {
+      min-height: 30px;
+      padding: 4px 10px;
+      font-size: 13px;
+    }
+
+    input[type="text"],
+    input[type="password"],
+    input[type="number"],
+    textarea {
+      width: 100%;
+      min-height: 38px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-input);
+      color: var(--text);
+    }
+
+    input::placeholder, textarea::placeholder {
+      color: var(--text-dim);
+    }
+
+    label {
+      display: block;
+      margin-bottom: 4px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    /* Top Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand img {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .badge-ok {
+      border-color: #1d6b5f;
+      background: var(--accent-soft);
+      color: #7ee8db;
+    }
+
+    .badge-warn {
+      border-color: #7a5410;
+      background: #2b2009;
+      color: #fcd34d;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-dim);
+      display: inline-block;
+    }
+
+    .dot-online { background: var(--accent); }
+    .dot-offline { background: #64748b; }
+
+    /* Cockpit Main */
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+
+    @media (max-width: 860px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+
+    .card h2 {
+      margin: 0 0 14px 0;
+      font-size: 16px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .id-box {
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .id-code {
+      font-family: var(--font-mono);
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--text);
+      background: transparent;
+      border: 0;
+      padding: 0;
+      min-height: auto;
+      text-align: left;
+    }
+
+    .id-code:hover {
+      background: transparent;
+      color: var(--accent-hover);
+    }
+
+    .pass-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+    }
+
+    .pass-code {
+      font-family: var(--font-mono);
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: #7ee8db;
+    }
+
+    .meta-note {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .toggles {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px 12px;
+      margin-bottom: 12px;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text);
+      cursor: pointer;
+      min-height: 28px;
+      margin-bottom: 0;
+      font-weight: 500;
+    }
+
+    .check-row input[type="checkbox"],
+    .check-row input[type="radio"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--accent);
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .incoming-banner {
+      background: #2f1416;
+      border: 1px solid #8a2c33;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .activity-list {
+      margin: 8px 0 0 0;
+      padding: 0;
+      list-style: none;
+      max-height: 112px;
+      overflow-y: auto;
+      border-top: 1px solid var(--border);
+      padding-top: 8px;
+    }
+
+    .activity-list li {
+      font-size: 12px;
+      color: var(--text-muted);
+      padding: 2px 0;
+      display: flex;
+      gap: 8px;
+    }
+
+    .activity-time {
+      font-family: var(--font-mono);
+      color: var(--text-dim);
+      flex-shrink: 0;
+    }
+
+    .field { margin-bottom: 12px; }
+
+    .mode-fieldset {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin: 0 0 12px 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+
+    .mode-fieldset legend {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      padding: 0 6px;
+    }
+
+    .alert-err {
+      background: #331317;
+      border: 1px solid #9b2c2c;
+      color: #fecaca;
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin-top: 10px;
+      font-size: 13px;
+    }
+
+    /* Tabs */
+    .tablist {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+
+    .tab-btn {
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 8px 14px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .tab-btn[aria-selected="true"] {
+      color: #7ee8db;
+      border-bottom-color: var(--accent);
+    }
+
+    .inline-form {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      margin-bottom: 12px;
+    }
+
+    .inline-form > div { flex: 1; min-width: 160px; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    th {
+      color: var(--text-muted);
+      font-weight: 600;
+      font-size: 12px;
+    }
+
+    .mono { font-family: var(--font-mono); }
+
+    .server-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    @media (max-width: 720px) {
+      .server-grid { grid-template-columns: 1fr; }
+    }
+
+    /* Session View */
+    #session-view {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    .session-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .session-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .session-body {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      position: relative;
+    }
+
+    .canvas-stage {
+      flex: 1;
+      min-width: 0;
+      background: #070a0e;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: auto;
+      position: relative;
+    }
+
+    .canvas-stage.drop-active {
+      outline: 3px dashed var(--accent);
+      outline-offset: -8px;
+    }
+
+    #remote-canvas {
+      display: block;
+      background: #000;
+      max-width: 100%;
+      max-height: 100%;
+      cursor: crosshair;
+      touch-action: none;
+    }
+
+    #remote-canvas.actual-size {
+      max-width: none;
+      max-height: none;
+    }
+
+    .drawer {
+      width: 460px;
+      max-width: 95vw;
+      background: var(--bg-elev);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .drawer-content {
+      padding: 12px;
+      overflow-y: auto;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .term-out {
+      background: #090d12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: #d9f9f5;
+      white-space: pre-wrap;
+      word-break: break-word;
+      min-height: 280px;
+      max-height: 60vh;
+      overflow-y: auto;
+      margin: 0;
+    }
+
+    .pop-panel {
+      background: var(--bg-card);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 14px;
+      min-width: 240px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    }
+
+    .pop-panel::backdrop { background: transparent; }
+
+    .pop-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .toast-region {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--bg-card);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 8px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      z-index: 1000;
+    }
+
+    .row-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body>
+  <!-- ======================== COCKPIT VIEW ======================== -->
+  <div id="cockpit-view">
+    <header class="topbar">
+      <div class="brand">
+        <img src="/local/icon.png" alt="PulseDesk 图标">
+        <h1>PulseDesk 远控</h1>
+      </div>
+      <div class="topbar-right">
+        <span id="vps-badge" class="badge badge-warn">未连接 VPS</span>
+        <button type="button" id="btn-goto-server" class="btn-sm">服务器设置</button>
+        <button type="button" id="btn-exit" class="btn-sm btn-ghost">安全退出</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <div class="grid-2">
+        <!-- Host Card -->
+        <section class="card" aria-labelledby="host-heading">
+          <h2 id="host-heading">
+            <span>本机可被控制</span>
+            <span id="host-meta" class="meta-note"></span>
+          </h2>
+
+          <div id="incoming-banner" class="incoming-banner hidden" role="status">
+            <span id="incoming-text">有远程设备正在连接本机</span>
+            <button type="button" id="btn-kick-all" class="btn-danger btn-sm">一键断开远控</button>
+          </div>
+
+          <div class="id-box">
+            <div>
+              <div class="meta-note">本机 9 位识别码 (点击复制)</div>
+              <button type="button" id="my-id-btn" class="id-code">--- --- ---</button>
+            </div>
+            <button type="button" id="btn-copy-id" class="btn-sm">复制识别码</button>
+          </div>
+
+          <div class="pass-row">
+            <div>
+              <div class="meta-note">临时访问密码 <span id="fixed-pass-flag"></span></div>
+              <span id="my-temp-pass" class="pass-code">------</span>
+            </div>
+            <div class="row-actions">
+              <button type="button" id="btn-copy-pass" class="btn-sm">复制密码</button>
+              <button type="button" id="btn-refresh-pass" class="btn-sm">换一个</button>
+            </div>
+          </div>
+
+          <div class="toggles">
+            <label class="check-row"><input type="checkbox" id="chk-paused"> 暂停接收新连接</label>
+            <label class="check-row"><input type="checkbox" id="chk-viewonly"> 仅允许观看</label>
+            <label class="check-row"><input type="checkbox" id="chk-terminal"> 允许远程终端</label>
+            <label class="check-row"><input type="checkbox" id="chk-tunnel"> 允许端口隧道</label>
+          </div>
+
+          <div class="meta-note" id="direct-port-note">直连监听端口: -</div>
+          <ul id="activity-list" class="activity-list" aria-label="本机活动日志"></ul>
+        </section>
+
+        <!-- Controller Card -->
+        <section class="card" aria-labelledby="ctrl-heading">
+          <h2 id="ctrl-heading">控制远程电脑</h2>
+          <form id="connect-form">
+            <div class="field">
+              <label for="target-id">对方 9 位识别码 (支持智能粘贴)</label>
+              <input id="target-id" type="text" inputmode="numeric" autocomplete="off" placeholder="例如 123 456 789" required>
+            </div>
+            <div class="field">
+              <label for="target-pass">访问密码 (临时或固定密码)</label>
+              <input id="target-pass" type="password" autocomplete="off" placeholder="输入对方访问密码" required>
+            </div>
+
+            <fieldset class="mode-fieldset">
+              <legend>连接模式</legend>
+              <label class="check-row"><input type="radio" name="conn-mode" value="desktop" checked> 桌面控制</label>
+              <label class="check-row"><input type="radio" name="conn-mode" value="files"> 文件管理</label>
+              <label class="check-row"><input type="radio" name="conn-mode" value="terminal"> 远程终端</label>
+              <label class="check-row"><input type="radio" name="conn-mode" value="tunnel"> 端口隧道</label>
+            </fieldset>
+
+            <div class="field">
+              <label class="check-row"><input type="checkbox" id="chk-force-relay"> 强制走 VPS 加密中继 (跳过 P2P 直连)</label>
+            </div>
+
+            <button type="submit" id="btn-connect" class="btn-primary" style="width:100%;">立即连接</button>
+            <div id="connect-error" class="alert-err hidden" role="alert"></div>
+          </form>
+        </section>
+      </div>
+
+      <!-- Bottom Tabs Card -->
+      <section class="card">
+        <div class="tablist" role="tablist" aria-label="设备与服务器管理">
+          <button type="button" class="tab-btn" role="tab" id="tab-favorites" aria-selected="true" aria-controls="panel-favorites">地址簿收藏</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-recents" aria-selected="false" aria-controls="panel-recents">最近连接</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-server" aria-selected="false" aria-controls="panel-server">VPS 服务器配置</button>
+        </div>
+
+        <div id="panel-favorites" role="tabpanel" aria-labelledby="tab-favorites">
+          <form id="fav-form" class="inline-form">
+            <div>
+              <label for="fav-id">设备识别码</label>
+              <input id="fav-id" type="text" placeholder="123 456 789" required>
+            </div>
+            <div>
+              <label for="fav-alias">备注名称</label>
+              <input id="fav-alias" type="text" placeholder="例如 办公室台式机">
+            </div>
+            <button type="submit">保存收藏</button>
+            <button type="button" id="btn-refresh-online">刷新在线状态</button>
+          </form>
+          <table>
+            <caption class="visually-hidden">收藏设备列表</caption>
+            <thead>
+              <tr>
+                <th scope="col">在线状态</th>
+                <th scope="col">识别码</th>
+                <th scope="col">备注</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="fav-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="panel-recents" role="tabpanel" aria-labelledby="tab-recents" class="hidden">
+          <p class="meta-note" style="margin-top:0;">出于安全考虑，PulseDesk 永不在本地磁盘保存远程设备的访问密码。</p>
+          <table>
+            <caption class="visually-hidden">最近连接设备</caption>
+            <thead>
+              <tr>
+                <th scope="col">识别码</th>
+                <th scope="col">模式</th>
+                <th scope="col">通道</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="recent-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="panel-server" role="tabpanel" aria-labelledby="tab-server" class="hidden">
+          <form id="server-form">
+            <div class="server-grid">
+              <div class="field">
+                <label for="cfg-id-server">ID 信令服务器 (hbbs)</label>
+                <input id="cfg-id-server" type="text" placeholder="vps.example.com:21116">
+              </div>
+              <div class="field">
+                <label for="cfg-relay-server">中继服务器 (hbbr，可选留空自动推断)</label>
+                <input id="cfg-relay-server" type="text" placeholder="vps.example.com:21117">
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfg-server-key">VPS Ed25519 公钥 (id_ed25519.pub 内容)</label>
+              <input id="cfg-server-key" type="text" placeholder="Base64 公钥，用于校验 VPS 签名与防中间人劫持">
+            </div>
+            <div class="field">
+              <label for="cfg-fixed-pass">本机固定访问密码 (可选，仅驻留内存不落盘)</label>
+              <input id="cfg-fixed-pass" type="password" autocomplete="new-password" placeholder="留空则保持当前设置；输入新值立即生效">
+            </div>
+            <div class="field">
+              <label class="check-row"><input type="checkbox" id="cfg-always-relay"> 默认所有连接强制走 VPS 加密中继</label>
+            </div>
+            <button type="submit" class="btn-primary">保存并重连</button>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ======================== REMOTE SESSION VIEW ======================== -->
+  <div id="session-view" class="hidden">
+    <header class="session-bar">
+      <div class="session-group">
+        <strong id="sess-peer-label">远程会话</strong>
+        <span id="transport-badge" class="badge badge-ok">E2EE</span>
+        <span id="stream-stats" class="meta-note mono">-- FPS</span>
+      </div>
+      <div class="session-group">
+        <button type="button" class="btn-sm" popovertarget="pop-quality">画质与显示</button>
+        <button type="button" class="btn-sm" popovertarget="pop-actions">快捷操作</button>
+        <button type="button" class="btn-sm" data-drawer="files">文件</button>
+        <button type="button" class="btn-sm" data-drawer="terminal">终端</button>
+        <button type="button" class="btn-sm" data-drawer="clipboard">剪贴板</button>
+        <button type="button" class="btn-sm" data-drawer="tunnel">隧道</button>
+        <button type="button" class="btn-sm" id="btn-shot">截图</button>
+        <button type="button" class="btn-sm" id="btn-fullscreen">全屏</button>
+        <button type="button" class="btn-danger btn-sm" id="btn-disconnect">断开</button>
+      </div>
+    </header>
+
+    <div id="pop-quality" popover class="pop-panel">
+      <div class="pop-stack">
+        <div>
+          <label for="opt-quality">JPEG 画质 (<span id="opt-quality-val">68</span>%)</label>
+          <input id="opt-quality" type="range" min="25" max="95" value="68" style="width:100%;">
+        </div>
+        <div>
+          <label for="opt-fps">帧率上限 (<span id="opt-fps-val">12</span> FPS)</label>
+          <input id="opt-fps" type="range" min="1" max="30" value="12" style="width:100%;">
+        </div>
+        <label class="check-row"><input type="checkbox" id="opt-actual-size"> 1:1 原始尺寸显示</label>
+        <label class="check-row"><input type="checkbox" id="opt-lock-input"> 防误触 (仅观看锁定输入)</label>
+      </div>
+    </div>
+
+    <div id="pop-actions" popover class="pop-panel">
+      <div class="pop-stack">
+        <button type="button" class="btn-sm" data-action="ctrl_alt_del">发送 Ctrl+Alt+Del</button>
+        <button type="button" class="btn-sm" data-action="show_desktop">显示桌面</button>
+        <button type="button" class="btn-sm" data-action="lock_screen">锁定远程屏幕</button>
+        <button type="button" class="btn-sm" id="btn-keyframe">强制刷新画面</button>
+      </div>
+    </div>
+
+    <div class="session-body">
+      <div id="canvas-stage" class="canvas-stage">
+        <canvas id="remote-canvas" width="1024" height="768" tabindex="0" aria-label="远程桌面画面"></canvas>
+      </div>
+
+      <aside id="session-drawer" class="drawer hidden" aria-label="远程工具面板">
+        <div class="session-bar" style="justify-content:space-between;">
+          <strong id="drawer-title">文件管理</strong>
+          <button type="button" id="btn-close-drawer" class="btn-sm btn-ghost">收起</button>
+        </div>
+
+        <!-- Files Drawer -->
+        <div id="drawer-files" class="drawer-content hidden">
+          <div class="row-actions" style="justify-content:space-between; align-items:center;">
+            <span id="fs-breadcrumbs" class="mono meta-note">/</span>
+            <div class="row-actions">
+              <button type="button" class="btn-sm" id="btn-fs-up">上级</button>
+              <button type="button" class="btn-sm" id="btn-fs-refresh">刷新</button>
+              <button type="button" class="btn-sm" id="btn-fs-mkdir">新建目录</button>
+            </div>
+          </div>
+          <div class="row-actions">
+            <label for="fs-upload-input" class="visually-hidden">上传文件到当前目录</label>
+            <input type="file" id="fs-upload-input" multiple style="font-size:12px;">
+          </div>
+          <div>
+            <label for="fs-filter" class="visually-hidden">筛选文件名</label>
+            <input id="fs-filter" type="text" placeholder="筛选当前目录文件...">
+          </div>
+          <table>
+            <caption class="visually-hidden">远程目录文件列表</caption>
+            <thead>
+              <tr>
+                <th scope="col">名称</th>
+                <th scope="col">大小</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="fs-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- Terminal Drawer -->
+        <div id="drawer-terminal" class="drawer-content hidden">
+          <div class="row-actions" style="justify-content:space-between;">
+            <span class="meta-note">环境变量已脱敏 (opt-in)</span>
+            <div class="row-actions">
+              <button type="button" class="btn-sm" id="btn-term-open">连接终端</button>
+              <button type="button" class="btn-sm" id="btn-term-ctrlc">Ctrl+C</button>
+              <button type="button" class="btn-sm" id="btn-term-clear">清屏</button>
+            </div>
+          </div>
+          <pre id="term-output" class="term-out" aria-live="off"></pre>
+          <form id="term-form" class="row-actions" style="flex-wrap:nowrap;">
+            <label for="term-input" class="visually-hidden">输入终端命令</label>
+            <input id="term-input" type="text" placeholder="输入命令并回车..." autocomplete="off">
+            <button type="submit" class="btn-primary btn-sm">发送</button>
+          </form>
+        </div>
+
+        <!-- Clipboard Drawer -->
+        <div id="drawer-clipboard" class="drawer-content hidden">
+          <label for="clip-text">同步文本到被控端</label>
+          <textarea id="clip-text" rows="6" placeholder="粘贴需要发送到远程电脑的文本..."></textarea>
+          <div class="row-actions">
+            <button type="button" class="btn-primary btn-sm" id="btn-clip-set">写入远程剪贴板</button>
+            <button type="button" class="btn-sm" id="btn-clip-type">作为按键键入</button>
+          </div>
+        </div>
+
+        <!-- Tunnel Drawer -->
+        <div id="drawer-tunnel" class="drawer-content hidden">
+          <p class="meta-note" style="margin:0;">通过 E2EE 通道将远程 TCP 服务安全映射至本机 127.0.0.1（需被控端开启「允许端口隧道」）。</p>
+          <form id="tunnel-form">
+            <div class="server-grid" style="margin-bottom:8px;">
+              <div>
+                <label for="tun-local-port">本地端口 (0=自动)</label>
+                <input id="tun-local-port" type="number" min="0" max="65535" value="0">
+              </div>
+              <div>
+                <label for="tun-target-port">远程端口</label>
+                <input id="tun-target-port" type="number" min="1" max="65535" placeholder="例如 8080" required>
+              </div>
+            </div>
+            <div class="field">
+              <label for="tun-target-host">远程目标主机</label>
+              <input id="tun-target-host" type="text" value="127.0.0.1">
+            </div>
+            <button type="submit" class="btn-primary btn-sm" style="width:100%;">添加转发规则</button>
+          </form>
+          <table>
+            <caption class="visually-hidden">TCP 端口隧道规则</caption>
+            <thead>
+              <tr>
+                <th scope="col">本地 -> 远程</th>
+                <th scope="col">状态</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="tun-tbody"></tbody>
+          </table>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div id="toast" class="toast-region hidden" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

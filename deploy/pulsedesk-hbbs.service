@@ -1,0 +1,20 @@
+[Unit]
+Description=PulseDesk ID & Rendezvous Server (hbbs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pulsedesk
+Group=pulsedesk
+WorkingDirectory=/var/lib/pulsedesk
+ExecStart=/usr/local/bin/pulsedesk-hbbs -k _ -data /var/lib/pulsedesk -admin 127.0.0.1:21114
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pulsedesk
+
+[Install]
+WantedBy=multi-user.target

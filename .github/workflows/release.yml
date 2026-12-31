@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without v prefix (e.g. 1.0.1)'
+        required: true
+        default: '1.0.0'
+        type: string
+      baked_server:
+        description: 'Optional VPS hbbs host:port baked into clients'
+        required: false
+        default: ''
+        type: string
+      baked_relay:
+        description: 'Optional VPS hbbr host:port baked into clients'
+        required: false
+        default: ''
+        type: string
+      baked_key:
+        description: 'Optional VPS Ed25519 public key baked into clients'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run vet and race tests
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Determine release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${INPUT_VERSION}"
+          fi
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build all 7 release artifacts
+        env:
+          PULSEDESK_VERSION: ${{ env.VERSION }}
+          PULSEDESK_SERVER: ${{ inputs.baked_server }}
+          PULSEDESK_RELAY: ${{ inputs.baked_relay }}
+          PULSEDESK_KEY: ${{ inputs.baked_key }}
+        run: |
+          node scripts/build-all.mjs
+          cd dist && sha256sum -c SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulsedesk-${{ env.VERSION }}
+          path: dist/*
+
+      - name: Publish or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "PulseDesk $TAG" --generate-notes
+          fi
