@@ -64,7 +64,7 @@ jobs:
           node-version: '22'
 
       - name: Set up JDK 21 for Android Gradle
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -127,38 +127,7 @@ jobs:
           if ! flutter build apk --release --build-name="${VERSION}" "${DART_DEFINES[@]}"; then
             echo "Retrying Android APK build with Maven Central mirror fallback..."
             mkdir -p ~/.gradle/init.d
-            cat << 'EOF' > ~/.gradle/init.d/maven-mirror-fallback.init.gradle.kts
-            fun org.gradle.api.artifacts.dsl.RepositoryHandler.rewriteMavenCentral() {
-                withType<org.gradle.api.artifacts.repositories.MavenArtifactRepository>().configureEach {
-                    val u = url.toString()
-                    if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
-                        setUrl("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/")
-                    }
-                }
-            }
-            beforeSettings {
-                pluginManagement.repositories {
-                    google()
-                    maven("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/")
-                    maven("https://maven.aliyun.com/repository/gradle-plugin/")
-                    rewriteMavenCentral()
-                }
-                dependencyResolutionManagement.repositories.rewriteMavenCentral()
-            }
-            settingsEvaluated {
-                pluginManagement.repositories.rewriteMavenCentral()
-                dependencyResolutionManagement.repositories.rewriteMavenCentral()
-            }
-            allprojects {
-                buildscript.repositories {
-                    google()
-                    maven("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/")
-                    maven("https://maven.aliyun.com/repository/gradle-plugin/")
-                    rewriteMavenCentral()
-                }
-                repositories.rewriteMavenCentral()
-            }
-            EOF
+            cp ../scripts/maven-mirror-fallback.init.gradle.kts ~/.gradle/init.d/
             flutter build apk --release --build-name="${VERSION}" "${DART_DEFINES[@]}"
           fi
           cp build/app/outputs/flutter-apk/app-release.apk ../dist/PulseDesk-Android.apk
