@@ -23,7 +23,8 @@ const (
 
 	ScreenMagic        byte = 0x57
 	ScreenHeaderBytes       = 16
-	ScreenMaxPayload        = 4 * 1024 * 1024
+	ScreenMaxPayload        = 7 * 1024 * 1024
+	ScreenMaxDim            = 16384
 	FrameTypeJPEG      byte = 0x01
 	FrameTypePNG       byte = 0x02
 	FlagKeyframe       byte = 1 << 0
@@ -77,13 +78,13 @@ func ReadFrame(r io.Reader, maxSize uint32) (byte, []byte, error) {
 func PackScreenFrame(frameType, screenID, flags byte, width, height uint16, seq uint32, payload []byte) []byte {
 	if width < 1 {
 		width = 1
-	} else if width > 4096 {
-		width = 4096
+	} else if width > ScreenMaxDim {
+		width = ScreenMaxDim
 	}
 	if height < 1 {
 		height = 1
-	} else if height > 4096 {
-		height = 4096
+	} else if height > ScreenMaxDim {
+		height = ScreenMaxDim
 	}
 	out := make([]byte, ScreenHeaderBytes+len(payload))
 	out[0] = ScreenMagic
@@ -113,7 +114,7 @@ func UnpackScreenFrame(data []byte) (frameType byte, width, height uint16, seq u
 	height = binary.LittleEndian.Uint16(data[6:8])
 	seq = binary.LittleEndian.Uint32(data[8:12])
 	pLen := binary.LittleEndian.Uint32(data[12:16])
-	if width < 1 || width > 4096 || height < 1 || height > 4096 || pLen > ScreenMaxPayload || len(data) != ScreenHeaderBytes+int(pLen) {
+	if width < 1 || width > ScreenMaxDim || height < 1 || height > ScreenMaxDim || pLen > ScreenMaxPayload || len(data) != ScreenHeaderBytes+int(pLen) {
 		return 0, 0, 0, 0, nil, errors.New("invalid screen frame dimensions or length")
 	}
 	return frameType, width, height, seq, data[ScreenHeaderBytes:], nil

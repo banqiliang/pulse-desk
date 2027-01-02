@@ -16,7 +16,7 @@ import (
 
 // Optionally baked at build time via -ldflags
 var (
-	version             = "1.1.0"
+	version             = "1.1.1"
 	defaultServer       = ""
 	defaultRelay        = ""
 	defaultKey          = ""
@@ -65,6 +65,9 @@ func main() {
 		fmt.Printf("PulseDesk Client %s\n", version)
 		return
 	}
+
+	client.ClaimSingleInstance(*ephemeral)
+	defer client.ClearRunningInstance(*ephemeral)
 
 	var serverExplicit, regionExplicit bool
 	flag.Visit(func(f *flag.Flag) {
@@ -129,6 +132,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("[pulsedesk] local GUI failed: %v", err)
 		}
+		client.SaveRunningInstance(*ephemeral, gui.Addr(), gui.Token(), version)
 		fmt.Printf("PulseDesk 本地控制台: %s\n", gui.URL())
 		if !*noBrowser {
 			go func() {

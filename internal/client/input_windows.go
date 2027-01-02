@@ -207,7 +207,7 @@ func InjectAction(action string) {
 	switch action {
 	case "ctrl_alt_del":
 		combo(0x11, 0x12, 0x2E)
-	case "win_d":
+	case "win_d", "show_desktop":
 		combo(0x5B, 0x44)
 	case "win_r":
 		combo(0x5B, 0x52)

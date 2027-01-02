@@ -2,10 +2,14 @@
   "use strict";
 
   const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-  const LOCAL_TOKEN = hashParams.get("token") || "";
-  if (hashParams.has("token")) {
+  let resolvedToken = hashParams.get("token") || "";
+  if (resolvedToken) {
+    try { sessionStorage.setItem("pulsedesk_local_token", resolvedToken); } catch (_) {}
     try { history.replaceState(null, "", window.location.pathname); } catch (_) {}
+  } else {
+    try { resolvedToken = sessionStorage.getItem("pulsedesk_local_token") || ""; } catch (_) {}
   }
+  const LOCAL_TOKEN = resolvedToken;
 
   const state = {
     status: null,
@@ -17,9 +21,12 @@
     uploadWaiters: {},
     tunnels: [],
     frameCount: 0,
+    gotFirstFrame: false,
+    decodingFrame: false,
+    pendingFrame: null,
     lastFpsTick: Date.now(),
-    lastWidth: 1024,
-    lastHeight: 768,
+    lastWidth: 1280,
+    lastHeight: 720,
     reqSeq: 1,
     activeDrawer: null,
     serverFormInitialized: false,
@@ -451,6 +458,18 @@
     }
   });
 
+  function showCanvasStatus(text) {
+    const box = $("canvas-status");
+    const txt = $("canvas-status-text");
+    if (!box || !txt) return;
+    txt.textContent = text;
+    box.classList.remove("hidden");
+  }
+
+  function hideCanvasStatus() {
+    $("canvas-status")?.classList.add("hidden");
+  }
+
   function openSessionView(res) {
     const wsURL = `ws://${window.location.host}/local/ws/session?sid=${encodeURIComponent(res.sessionId)}&token=${encodeURIComponent(LOCAL_TOKEN)}`;
     const ws = new WebSocket(wsURL);
@@ -468,7 +487,27 @@
     state.tunnels = [];
     state.fsPath = "/";
     state.fsEntries = [];
+    state.frameCount = 0;
+    state.gotFirstFrame = false;
+    state.pendingFrame = null;
+    state.lastFpsTick = Date.now();
     $("term-output").textContent = "";
+    $("stream-stats").textContent = "-- FPS";
+
+    const hw = Number(res.hostInfo?.width) || 0;
+    const hh = Number(res.hostInfo?.height) || 0;
+    if (hw > 0 && hh > 0) {
+      canvas.width = hw;
+      canvas.height = hh;
+    }
+    ctx.fillStyle = "#070a0e";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (!res.mode || res.mode === "desktop" || res.mode === "view") {
+      showCanvasStatus("正在同步远程桌面画面...");
+    } else {
+      hideCanvasStatus();
+    }
 
     $("cockpit-view").classList.add("hidden");
     $("session-view").classList.remove("hidden");
@@ -476,13 +515,18 @@
     $("transport-badge").textContent = transportLabel(res.transport, res.viaNode);
     $("opt-lock-input").checked = Boolean(res.hostInfo?.viewOnly);
 
-    ws.addEventListener("message", (ev) => {
+    ws.addEventListener("message", async (ev) => {
       if (typeof ev.data === "string") {
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
         handleSessionJSON(msg);
-      } else {
-        handleScreenBinary(new Uint8Array(ev.data));
+      } else if (ev.data instanceof ArrayBuffer) {
+        enqueueScreenFrame(new Uint8Array(ev.data));
+      } else if (ev.data instanceof Blob) {
+        try {
+          const ab = await ev.data.arrayBuffer();
+          enqueueScreenFrame(new Uint8Array(ab));
+        } catch (_) {}
       }
     });
 
@@ -496,13 +540,18 @@
       if (res.mode === "files") openDrawer("files");
       else if (res.mode === "terminal") openDrawer("terminal");
       else if (res.mode === "tunnel") openDrawer("tunnel");
-      else closeDrawer();
+      else {
+        closeDrawer();
+        sendWS("desktop.keyframe", {});
+      }
     });
   }
 
   function closeSessionView(msg) {
     const s = state.session;
     state.session = null;
+    state.pendingFrame = null;
+    hideCanvasStatus();
     if (s && s.ws) {
       try { s.ws.close(); } catch (_) {}
     }
@@ -530,7 +579,27 @@
   const canvas = $("remote-canvas");
   const ctx = canvas.getContext("2d");
 
-  async function handleScreenBinary(bytes) {
+  function enqueueScreenFrame(bytes) {
+    state.pendingFrame = bytes;
+    if (!state.decodingFrame) {
+      drainPendingFrames();
+    }
+  }
+
+  async function drainPendingFrames() {
+    state.decodingFrame = true;
+    try {
+      while (state.pendingFrame && state.session) {
+        const next = state.pendingFrame;
+        state.pendingFrame = null;
+        await renderScreenBinary(next);
+      }
+    } finally {
+      state.decodingFrame = false;
+    }
+  }
+
+  async function renderScreenBinary(bytes) {
     if (bytes.length < 16 || bytes[0] !== 0x57) return;
     const frameType = bytes[1];
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -552,9 +621,13 @@
       ctx.drawImage(bmp, 0, 0);
       bmp.close();
 
+      hideCanvasStatus();
       state.frameCount++;
       const now = Date.now();
-      if (now - state.lastFpsTick >= 1000) {
+      if (!state.gotFirstFrame) {
+        state.gotFirstFrame = true;
+        $("stream-stats").textContent = `${w}×${h} · 实时`;
+      } else if (now - state.lastFpsTick >= 1000) {
         const fps = ((state.frameCount * 1000) / (now - state.lastFpsTick)).toFixed(1);
         $("stream-stats").textContent = `${w}×${h} · ${fps} FPS`;
         state.frameCount = 0;
@@ -652,6 +725,11 @@
     });
   });
   $("btn-keyframe").addEventListener("click", () => sendWS("desktop.keyframe", {}));
+  $("btn-retry-frame")?.addEventListener("click", () => {
+    sendWS("desktop.resume", {});
+    sendWS("desktop.keyframe", {});
+    toast("已请求重新同步远程画面");
+  });
   $("btn-shot").addEventListener("click", () => {
     const a = document.createElement("a");
     a.href = canvas.toDataURL("image/png");
@@ -697,6 +775,13 @@
     switch (msg.type) {
       case "session.meta":
         if (p.tunnels) { state.tunnels = p.tunnels; renderTunnels(); }
+        break;
+      case "desktop.status":
+        if (p.ok === false) {
+          showCanvasStatus(`远程画面暂不可用：${p.error || "被控端采集受限"}`);
+        } else {
+          hideCanvasStatus();
+        }
         break;
       case "session.closed":
       case "host.kick":

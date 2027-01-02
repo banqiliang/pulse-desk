@@ -22,13 +22,15 @@ type ControllerSession struct {
 	HostInfo     map[string]any
 	econn        *protocol.EncryptedConn
 	tunnels      *TunnelController
-	onJSON       func(protocol.SessionEnvelope)
-	onFrame      func([]byte)
-	onClosed     func(reason string)
-	handlerMu    sync.RWMutex
-	closeOnce    sync.Once
-	closedReason string
-	closed       bool
+	onJSON            func(protocol.SessionEnvelope)
+	onFrame           func([]byte)
+	onClosed          func(reason string)
+	lastFrame         []byte
+	lastDesktopStatus *protocol.SessionEnvelope
+	handlerMu         sync.RWMutex
+	closeOnce         sync.Once
+	closedReason      string
+	closed            bool
 }
 
 func (cs *ControllerSession) SetHandlers(onJSON func(protocol.SessionEnvelope), onFrame func([]byte), onClosed func(string)) {
@@ -38,7 +40,19 @@ func (cs *ControllerSession) SetHandlers(onJSON func(protocol.SessionEnvelope), 
 	cs.onClosed = onClosed
 	already := cs.closed
 	reason := cs.closedReason
+	cachedFrame := append([]byte(nil), cs.lastFrame...)
+	var cachedStatus *protocol.SessionEnvelope
+	if cs.lastDesktopStatus != nil {
+		cp := *cs.lastDesktopStatus
+		cachedStatus = &cp
+	}
 	cs.handlerMu.Unlock()
+	if len(cachedFrame) > 0 && onFrame != nil {
+		onFrame(cachedFrame)
+	}
+	if cachedStatus != nil && onJSON != nil {
+		onJSON(*cachedStatus)
+	}
 	if already && onClosed != nil {
 		go onClosed(reason)
 	}
@@ -91,9 +105,10 @@ func (cs *ControllerSession) readLoop() {
 		}
 		switch mt {
 		case protocol.MsgScreenFrame:
-			cs.handlerMu.RLock()
+			cs.handlerMu.Lock()
+			cs.lastFrame = append(cs.lastFrame[:0], payload...)
 			fn := cs.onFrame
-			cs.handlerMu.RUnlock()
+			cs.handlerMu.Unlock()
 			if fn != nil {
 				fn(payload)
 			}
@@ -106,6 +121,12 @@ func (cs *ControllerSession) readLoop() {
 			var env protocol.SessionEnvelope
 			if json.Unmarshal(payload, &env) != nil {
 				continue
+			}
+			if env.Type == "desktop.status" {
+				cp := env
+				cs.handlerMu.Lock()
+				cs.lastDesktopStatus = &cp
+				cs.handlerMu.Unlock()
 			}
 			if strings.HasPrefix(env.Type, "tunnel.") {
 				cs.tunnels.HandleControl(env)

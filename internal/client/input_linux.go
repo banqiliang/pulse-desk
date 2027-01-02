@@ -137,7 +137,7 @@ func InjectAction(action string) {
 	switch action {
 	case "ctrl_alt_del":
 		_ = exec.Command("xdotool", "key", "ctrl+alt+Delete").Run()
-	case "win_d":
+	case "win_d", "show_desktop":
 		_ = exec.Command("xdotool", "key", "super+d").Run()
 	case "win_r":
 		_ = exec.Command("xdotool", "key", "alt+F2").Run()

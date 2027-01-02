@@ -105,7 +105,7 @@ func InjectAction(action string) {
 		runJXA(`Application('System Events').keystroke('c', {using: 'command down'});`)
 	case "ctrl_v":
 		runJXA(`Application('System Events').keystroke('v', {using: 'command down'});`)
-	case "win_d":
+	case "win_d", "show_desktop":
 		runJXA(`Application('System Events').keyCode(103);`)
 	case "alt_tab":
 		runJXA(`Application('System Events').keyCode(48, {using: 'command down'});`)

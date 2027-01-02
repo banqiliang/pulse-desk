@@ -90,6 +90,10 @@ func (g *LocalGUI) Addr() string {
 	return g.addr
 }
 
+func (g *LocalGUI) Token() string {
+	return g.token
+}
+
 func (g *LocalGUI) Close() {
 	if g.srv != nil {
 		_ = g.srv.Close()
@@ -501,6 +505,10 @@ func (g *LocalGUI) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 	)
+
+	if cs.Mode == "" || cs.Mode == "desktop" || cs.Mode == "view" {
+		_ = cs.SendJSON(protocol.SessionEnvelope{Type: "desktop.keyframe", Payload: map[string]any{}})
+	}
 
 	// Read controller UI messages -> E2EE peer connection
 	for {

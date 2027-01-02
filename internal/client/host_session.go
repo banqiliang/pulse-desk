@@ -863,7 +863,17 @@ func (he *HostEngine) canControl(sess *hostActiveSession) bool {
 }
 
 func (he *HostEngine) captureLoop(sess *hostActiveSession) {
-	var seq uint32
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var (
+		seq         uint32
+		firstTick   = true
+		hadErr      bool
+		loggedErr   bool
+		lastErrPush time.Time
+	)
+
 	for {
 		fps := int(sess.fps.Load())
 		if fps < 1 {
@@ -871,11 +881,15 @@ func (he *HostEngine) captureLoop(sess *hostActiveSession) {
 		}
 		interval := time.Second / time.Duration(fps)
 
-		select {
-		case <-sess.closedCh:
-			return
-		case <-sess.keyframe:
-		case <-time.After(interval):
+		if firstTick {
+			firstTick = false
+		} else {
+			select {
+			case <-sess.closedCh:
+				return
+			case <-sess.keyframe:
+			case <-time.After(interval):
+			}
 		}
 
 		if sess.paused.Load() {
@@ -884,7 +898,39 @@ func (he *HostEngine) captureLoop(sess *hostActiveSession) {
 		q := int(sess.quality.Load())
 		jpg, w, h, err := he.capturer.CaptureJPEG(q)
 		if err != nil || len(jpg) == 0 {
+			errMsg := "画面采集返回空数据"
+			if err != nil {
+				errMsg = err.Error()
+			}
+			hadErr = true
+			if !loggedErr {
+				loggedErr = true
+				he.logEvent("warn", "屏幕采集异常: "+errMsg)
+				he.notify()
+			}
+			if time.Since(lastErrPush) >= 3*time.Second {
+				lastErrPush = time.Now()
+				_ = sess.econn.WriteJSON(protocol.SessionEnvelope{
+					Type: "desktop.status",
+					Payload: map[string]any{
+						"ok":          false,
+						"error":       errMsg,
+						"captureMode": he.capturer.Mode(),
+					},
+				})
+			}
 			continue
+		}
+		if hadErr {
+			hadErr = false
+			loggedErr = false
+			_ = sess.econn.WriteJSON(protocol.SessionEnvelope{
+				Type: "desktop.status",
+				Payload: map[string]any{
+					"ok":          true,
+					"captureMode": he.capturer.Mode(),
+				},
+			})
 		}
 		seq++
 		frame := protocol.PackScreenFrame(protocol.FrameTypeJPEG, 0, protocol.FlagKeyframe, uint16(w), uint16(h), seq, jpg)
