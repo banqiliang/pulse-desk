@@ -28,10 +28,13 @@ type CloudConfig struct {
 	TotalMbps    int
 	RegionLabel  string
 	Version      string
+	CNBridgeHBBS string
+	CNBridgeHBBR string
+	CNBridgeKey  string
 }
 
 // CloudServer unifies HBBS rendezvous, HBBR zero-knowledge blind relay, NAT probe,
-// and Mainland-China Geo-IP routing on a single HTTP/WebSocket port (e.g. Cloud Run TLS 443).
+// Mainland-China Geo-IP routing, and standalone Mobile/Desktop WebCrypto E2EE PWA on a single HTTP/WS port.
 type CloudServer struct {
 	cfg      CloudConfig
 	hbbs     *HBBSServer
@@ -46,7 +49,7 @@ func NewCloudServer(cfg CloudConfig) (*CloudServer, error) {
 		cfg.Port = 8080
 	}
 	if cfg.Version == "" {
-		cfg.Version = "1.1.0"
+		cfg.Version = "1.2.0"
 	}
 	if cfg.RegionLabel == "" {
 		cfg.RegionLabel = "global"
@@ -88,12 +91,23 @@ func NewCloudServer(cfg CloudConfig) (*CloudServer, error) {
 func (cs *CloudServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", cs.handleRoot)
+	mux.HandleFunc("/app", cs.handlePWAIndex)
+	mux.HandleFunc("/pwa.js", cs.handlePWAJS)
+	mux.HandleFunc("/sw.js", cs.handlePWASW)
+	mux.HandleFunc("/manifest.webmanifest", cs.handlePWAManifest)
+	mux.HandleFunc("/icon-192.png", cs.handlePWAIcon192)
+	mux.HandleFunc("/apple-touch-icon.png", cs.handlePWAIcon192)
+	mux.HandleFunc("/favicon.ico", cs.handlePWAIcon192)
+	mux.HandleFunc("/icon-512.png", cs.handlePWAIcon512)
+	mux.HandleFunc("/pwa-config", cs.handlePWAConfig)
 	mux.HandleFunc("/healthz", cs.handleHealthz)
 	mux.HandleFunc("/status", cs.handleStatus)
 	mux.HandleFunc("/geo", cs.handleGeo)
 	mux.HandleFunc("/ws/nat", cs.handleWSNAT)
 	mux.HandleFunc("/ws/hbbs", cs.handleWSHBBS)
 	mux.HandleFunc("/ws/hbbr", cs.handleWSHBBR)
+	mux.HandleFunc("/ws/cn-hbbs", cs.handleWSCNHBBS)
+	mux.HandleFunc("/ws/cn-hbbr", cs.handleWSCNHBBR)
 	return mux
 }
 
@@ -204,13 +218,17 @@ func (cs *CloudServer) handleRoot(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		cs.handlePWAIndex(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"service":   "PulseDesk Global Signaling & Blind Relay",
+		"service":   "PulseDesk Global Signaling, Blind Relay & Mobile PWA",
 		"status":    "online",
 		"region":    cs.cfg.RegionLabel,
 		"version":   cs.cfg.Version,
-		"endpoints": []string{"/status", "/geo", "/ws/nat", "/ws/hbbs", "/ws/hbbr"},
+		"endpoints": []string{"/app", "/status", "/geo", "/ws/nat", "/ws/hbbs", "/ws/hbbr", "/ws/cn-hbbs", "/ws/cn-hbbr"},
 	})
 }
 

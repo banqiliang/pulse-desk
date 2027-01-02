@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_label">PulseDesk 远程触控服务</string>
+    <string name="accessibility_service_desc">允许经过端到端加密认证的 PulseDesk 远程主控端在本设备执行点击、滑动与导航按键操作。您可随时在 PulseDesk 内一键断开会话或关闭此服务。</string>
+</resources>

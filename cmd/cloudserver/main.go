@@ -12,7 +12,12 @@ import (
 	"pulsedesk/internal/server"
 )
 
-var version = "1.1.0"
+var (
+	version             = "1.2.0"
+	defaultCNBridgeHBBS = ""
+	defaultCNBridgeHBBR = ""
+	defaultCNBridgeKey  = ""
+)
 
 func main() {
 	defaultPort := 8080
@@ -37,9 +42,12 @@ func main() {
 	limitMbps := flag.Int("limit-mbps", 32, "Per-session relay cap (Mbps)")
 	totalMbps := flag.Int("total-mbps", 256, "Global relay cap (Mbps)")
 	regionLabel := flag.String("region", "global", "Node region label exposed on /status and /geo")
+	cnHBBS := flag.String("cn-hbbs", defaultCNBridgeHBBS, "Optional pinned Mainland China VPS hbbs host:port for Web PWA bridge")
+	cnHBBR := flag.String("cn-hbbr", defaultCNBridgeHBBR, "Optional pinned Mainland China VPS hbbr host:port for Web PWA bridge")
+	cnKey := flag.String("cn-key", defaultCNBridgeKey, "Optional Mainland China VPS Ed25519 public key (base64)")
 	flag.Parse()
 
-	if env := os.Getenv("ALWAYS_USE_RELAY"); strings.EqualFold(env, "Y") || strings.EqualFold(env, "true") || strings.EqualFold(env, "1" ) {
+	if env := os.Getenv("ALWAYS_USE_RELAY"); strings.EqualFold(env, "Y") || strings.EqualFold(env, "true") || strings.EqualFold(env, "1") {
 		*alwaysRelay = true
 	}
 	if *relays == "" {
@@ -71,6 +79,9 @@ func main() {
 		TotalMbps:    *totalMbps,
 		RegionLabel:  *regionLabel,
 		Version:      version,
+		CNBridgeHBBS: *cnHBBS,
+		CNBridgeHBBR: *cnHBBR,
+		CNBridgeKey:  *cnKey,
 	})
 	if err != nil {
 		log.Fatalf("[pulsedesk-cloud] init error: %v", err)

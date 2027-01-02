@@ -11,7 +11,7 @@ import (
 	"pulsedesk/internal/server"
 )
 
-var version = "1.0.0"
+var version = "1.2.0"
 
 func main() {
 	port := flag.Int("p", 21116, "Rendezvous TCP/UDP port (NAT probe uses port-1)")
