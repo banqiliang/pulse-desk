@@ -343,4 +343,129 @@ func TestPickRelayCloudNAT(t *testing.T) {
 	if got := srv.pickRelay("1.15.248.178"); got != "1.15.248.178:21117" {
 		t.Fatalf("expected 1.15.248.178:21117 for public IP, got %q", got)
 	}
+	if got := srv.pickRelay("wss://pulsedesk-global.a.run.app/ws/hbbr"); got != "wss://pulsedesk-global.a.run.app/ws/hbbr" {
+		t.Fatalf("expected wss URL passthrough, got %q", got)
+	}
+}
+
+func TestCloudServerWebSocketAndGeo(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := NewCloudServer(CloudConfig{
+		Bind:        "127.0.0.1",
+		Port:        freeTCPPort(t),
+		DataDir:     dir,
+		RegionLabel: "global",
+		Version:     "1.1.0",
+	})
+	if err != nil {
+		t.Fatalf("NewCloudServer: %v", err)
+	}
+	if err := cs.Start(); err != nil {
+		t.Fatalf("cs.Start: %v", err)
+	}
+	defer cs.Stop()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", cs.Port())
+
+	// 1. /geo with Mainland China IP (plus spoofed leading XFF hop)
+	reqCN, _ := http.NewRequest(http.MethodGet, baseURL+"/geo", nil)
+	reqCN.Header.Set("X-Forwarded-For", "8.8.8.8, 1.15.248.178")
+	respCN, err := http.DefaultClient.Do(reqCN)
+	if err != nil {
+		t.Fatalf("GET /geo CN: %v", err)
+	}
+	var geoCN protocol.GeoReply
+	_ = json.NewDecoder(respCN.Body).Decode(&geoCN)
+	_ = respCN.Body.Close()
+	if !geoCN.IsMainlandChina || geoCN.RecommendedNode != "cn" || geoCN.ObservedIP != "1.15.248.178" {
+		t.Fatalf("expected Mainland China recommendation, got %+v", geoCN)
+	}
+
+	// 2. /geo with Overseas IP
+	reqUS, _ := http.NewRequest(http.MethodGet, baseURL+"/geo", nil)
+	reqUS.Header.Set("X-Forwarded-For", "1.15.248.178, 136.119.14.4")
+	respUS, err := http.DefaultClient.Do(reqUS)
+	if err != nil {
+		t.Fatalf("GET /geo US: %v", err)
+	}
+	var geoUS protocol.GeoReply
+	_ = json.NewDecoder(respUS.Body).Decode(&geoUS)
+	_ = respUS.Body.Close()
+	if geoUS.IsMainlandChina || geoUS.RecommendedNode != "global" || geoUS.ObservedIP != "136.119.14.4" {
+		t.Fatalf("expected global recommendation, got %+v", geoUS)
+	}
+
+	// 3. WebSocket /ws/hbbs registration + /ws/hbbr blind relay pairing
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	wsHBBS, _ := protocol.ResolveWSEndpoint(baseURL, "/ws/hbbs")
+	hostWS, err := protocol.DialWebSocketStream(wsHBBS, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial ws hbbs: %v", err)
+	}
+	defer hostWS.Close()
+	subRaw, _ := json.Marshal(protocol.RendezvousMsg{
+		Type: "peer.subscribe",
+		Payload: map[string]any{
+			"id":         "555666777",
+			"uuid":       "uuid-cloud-1",
+			"pubKeyB64":  base64.StdEncoding.EncodeToString(pub),
+			"directPort": 0,
+		},
+	})
+	_ = protocol.WriteFrame(hostWS, protocol.MsgJSON, subRaw)
+	subRes := readRendezvous(t, hostWS)
+	if !protocol.PayloadBool(subRes.Payload, "ok") {
+		t.Fatalf("ws subscribe failed: %+v", subRes.Payload)
+	}
+
+	ctrlWS, err := protocol.DialWebSocketStream(wsHBBS, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial ctrl ws hbbs: %v", err)
+	}
+	defer ctrlWS.Close()
+	cReqRaw, _ := json.Marshal(protocol.RendezvousMsg{
+		Type: "connect.request",
+		Payload: map[string]any{
+			"targetId":   "555666777",
+			"forceRelay": true,
+		},
+	})
+	_ = protocol.WriteFrame(ctrlWS, protocol.MsgJSON, cReqRaw)
+	inc := readRendezvous(t, hostWS)
+	cRes := readRendezvous(t, ctrlWS)
+	relayURL := protocol.PayloadString(cRes.Payload, "relayServer")
+	sessUUID := protocol.PayloadString(cRes.Payload, "sessionUuid")
+	if inc.Type != "incoming.session" || relayURL != fmt.Sprintf("ws://127.0.0.1:%d/ws/hbbr", cs.Port()) {
+		t.Fatalf("unexpected ws relayURL=%q inc=%+v", relayURL, inc)
+	}
+
+	r1, err := protocol.DialWebSocketStream(relayURL, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial ws hbbr r1: %v", err)
+	}
+	defer r1.Close()
+	r2, err := protocol.DialWebSocketStream(relayURL, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial ws hbbr r2: %v", err)
+	}
+	defer r2.Close()
+
+	jr, _ := json.Marshal(protocol.RelayJoinReq{SessionUUID: sessUUID})
+	_ = protocol.WriteFrame(r1, protocol.MsgJSON, jr)
+	_ = protocol.WriteFrame(r2, protocol.MsgJSON, jr)
+
+	var a1, a2 [1]byte
+	if _, err := io.ReadFull(r1, a1[:]); err != nil || a1[0] != 0x01 {
+		t.Fatalf("ws relay r1 ack failed: %v", err)
+	}
+	if _, err := io.ReadFull(r2, a2[:]); err != nil || a2[0] != 0x01 {
+		t.Fatalf("ws relay r2 ack failed: %v", err)
+	}
+
+	msg := []byte("BLIND_WSS_CIPHERTEXT_PAYLOAD")
+	go func() { _, _ = r1.Write(msg) }()
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(r2, got); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("ws relay payload mismatch: %v", err)
+	}
 }

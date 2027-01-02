@@ -406,4 +406,152 @@ func TestResolveRelayAddrCloudNAT(t *testing.T) {
 	if got := resolveRelayAddr("10.0.0.7:21117", "", "10.0.0.7"); got != "10.0.0.7:21117" {
 		t.Fatalf("expected 10.0.0.7:21117, got %q", got)
 	}
+	if got := resolveRelayAddr("", "", "https://pulsedesk-global-yyl5aq42ua-uw.a.run.app"); got != "wss://pulsedesk-global-yyl5aq42ua-uw.a.run.app/ws/hbbr" {
+		t.Fatalf("expected wss hbbr URL, got %q", got)
+	}
 }
+
+func TestDualRegionSmartRoutingAndCrossBorderE2EE(t *testing.T) {
+	// 1. Start Mainland China (CN) raw TCP/UDP VPS server (with mandatory Ed25519 ServerKey)
+	cnKey, _, _, cnHBBS, cnHBBR := startTestInfra(t, 31416)
+
+	// 2. Start Overseas Google Cloud HTTP/WebSocket unified server
+	cloudKP, err := server.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	cloudSrv, err := server.NewCloudServer(server.CloudConfig{
+		Version:     "1.1.0",
+		RegionLabel: "global",
+		DataDir:     t.TempDir(),
+		KeyPair:     &cloudKP,
+		LimitMbps:   64,
+		TotalMbps:   128,
+	})
+	if err != nil {
+		t.Fatalf("NewCloudServer: %v", err)
+	}
+	cloudLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen cloud: %v", err)
+	}
+	cloudHTTP := &http.Server{Handler: cloudSrv.Handler()}
+	go func() { _ = cloudHTTP.Serve(cloudLn) }()
+	t.Cleanup(func() {
+		_ = cloudHTTP.Close()
+		cloudSrv.Stop()
+	})
+	globalURL := fmt.Sprintf("http://127.0.0.1:%d", cloudLn.Addr().(*net.TCPAddr).Port)
+
+	dualDef := DefaultRoutingConfig{
+		RegionMode:   "auto",
+		CNServer:     cnHBBS,
+		CNRelay:      cnHBBR,
+		CNKey:        cnKey,
+		GlobalServer: globalURL,
+		AlwaysRelay:  true,
+	}
+
+	// 3. Overseas Host & Overseas Controller (auto Geo-IP -> selects Google Cloud + standby on CN VPS)
+	t.Setenv("PULSEDESK_FORCE_GEO_IP", "136.119.14.4")
+	globalHostCfg, _ := NewConfigStoreDual(true, dualDef)
+	globalHost, err := NewHostEngine(HostOptions{
+		RootDir:       t.TempDir(),
+		DirectPort:    0,
+		AllowTerminal: true,
+		Ephemeral:     true,
+	}, globalHostCfg)
+	if err != nil {
+		t.Fatalf("NewHostEngine globalHost: %v", err)
+	}
+	defer globalHost.Stop()
+	waitForConnected(t, globalHost.Rendezvous())
+	waitForConnected(t, globalHost.StandbyRendezvous())
+
+	snapG := globalHost.StatusSnapshot()
+	if snapG["activeNode"] != "global" {
+		t.Fatalf("expected overseas client to auto-select global node, got %v", snapG["activeNode"])
+	}
+	if snapG["standbyConnected"] != true {
+		t.Fatalf("expected overseas host standbyConnected=true on CN VPS")
+	}
+
+	globalCtrlCfg, _ := NewConfigStoreDual(true, dualDef)
+	globalCtrlHost, err := NewHostEngine(HostOptions{
+		RootDir:    t.TempDir(),
+		DirectPort: 0,
+		Ephemeral:  true,
+	}, globalCtrlCfg)
+	if err != nil {
+		t.Fatalf("NewHostEngine globalCtrlHost: %v", err)
+	}
+	defer globalCtrlHost.Stop()
+	waitForConnected(t, globalCtrlHost.Rendezvous())
+	waitForConnected(t, globalCtrlHost.StandbyRendezvous())
+	globalCtrl := NewControllerManagerWithHost(globalCtrlCfg, globalCtrlHost)
+	defer globalCtrl.CloseAll()
+
+	// 4. Mainland China Host & Controller (auto Geo-IP -> selects CN VPS, standby disabled!)
+	t.Setenv("PULSEDESK_FORCE_GEO_IP", "1.15.248.178")
+	cnHostCfg, _ := NewConfigStoreDual(true, dualDef)
+	cnHost, err := NewHostEngine(HostOptions{
+		RootDir:       t.TempDir(),
+		DirectPort:    0,
+		AllowTerminal: true,
+		Ephemeral:     true,
+	}, cnHostCfg)
+	if err != nil {
+		t.Fatalf("NewHostEngine cnHost: %v", err)
+	}
+	defer cnHost.Stop()
+	waitForConnected(t, cnHost.Rendezvous())
+
+	snapCN := cnHost.StatusSnapshot()
+	if snapCN["activeNode"] != "cn" {
+		t.Fatalf("expected Mainland client to auto-select cn node, got %v", snapCN["activeNode"])
+	}
+	if snapCN["standbyEnabled"] != false {
+		t.Fatalf("expected Mainland client standbyEnabled=false to avoid GFW retries")
+	}
+	cnCtrl := NewControllerManagerWithHost(cnHostCfg, cnHost)
+	defer cnCtrl.CloseAll()
+
+	// 5. Verify Global <-> Global E2EE session over WebSocket blind relay (/ws/hbbr)
+	globalPass := snapG["tempPass"].(string)
+	csGG, err := globalCtrl.Connect(globalHost.Identity().ID, globalPass, "terminal", true)
+	if err != nil {
+		t.Fatalf("Global->Global WebSocket relay connect failed: %v", err)
+	}
+	if csGG.Transport != "relay" || csGG.ViaNode != "global" {
+		t.Fatalf("expected relay via global, got transport=%s viaNode=%s", csGG.Transport, csGG.ViaNode)
+	}
+	csGG.Close("done", true)
+
+	// 6. Verify Merged Online Query sees BOTH Overseas and Mainland peers
+	merged, err := globalCtrlHost.QueryOnlineMerged([]string{globalHost.Identity().ID, cnHost.Identity().ID})
+	if err != nil || len(merged) != 2 || !merged[0] || !merged[1] {
+		t.Fatalf("expected merged online [true, true], got %v (err=%v)", merged, err)
+	}
+
+	// 7. Cross-border Direction A: Overseas Controller -> Mainland Host (automatic fallback Global -> CN)
+	cnPass := snapCN["tempPass"].(string)
+	csGC, err := globalCtrl.Connect(cnHost.Identity().ID, cnPass, "files", true)
+	if err != nil {
+		t.Fatalf("Global->CN cross-border connect failed: %v", err)
+	}
+	if csGC.ViaNode != "cn" {
+		t.Fatalf("expected Global->CN fallback viaNode=cn, got %s", csGC.ViaNode)
+	}
+	csGC.Close("done", true)
+
+	// 8. Cross-border Direction B: Mainland Controller -> Overseas Host (via standby CN registration + AltServerSigs)
+	csCG, err := cnCtrl.Connect(globalHost.Identity().ID, globalPass, "files", true)
+	if err != nil {
+		t.Fatalf("CN->Global cross-border connect failed: %v", err)
+	}
+	if csCG.ViaNode != "cn" {
+		t.Fatalf("expected CN->Global connect viaNode=cn without touching Google, got %s", csCG.ViaNode)
+	}
+	csCG.Close("done", true)
+}
+

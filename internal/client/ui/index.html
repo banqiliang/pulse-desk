@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>PulseDesk 远控 | 自建 VPS 端到端加密桌面</title>
+  <title>PulseDesk 远控 | 双区智能分流端到端加密桌面</title>
   <link rel="icon" type="image/png" href="/local/icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <style>
@@ -624,8 +624,8 @@
         <h1>PulseDesk 远控</h1>
       </div>
       <div class="topbar-right">
-        <span id="vps-badge" class="badge badge-warn">未连接 VPS</span>
-        <button type="button" id="btn-goto-server" class="btn-sm">服务器设置</button>
+        <span id="vps-badge" class="badge badge-warn">未连接服务器</span>
+        <button type="button" id="btn-goto-server" class="btn-sm">节点与分流</button>
         <button type="button" id="btn-exit" class="btn-sm btn-ghost">安全退出</button>
       </div>
     </header>
@@ -679,7 +679,7 @@
           <h2 id="ctrl-heading">控制远程电脑</h2>
           <form id="connect-form">
             <div class="field">
-              <label for="target-id">对方 9 位识别码 (支持智能粘贴)</label>
+              <label for="target-id">对方 9 位识别码 (支持跨大陆/海外节点互通)</label>
               <input id="target-id" type="text" inputmode="numeric" autocomplete="off" placeholder="例如 123 456 789" required>
             </div>
             <div class="field">
@@ -696,7 +696,7 @@
             </fieldset>
 
             <div class="field">
-              <label class="check-row"><input type="checkbox" id="chk-force-relay"> 强制走 VPS 加密中继 (跳过 P2P 直连)</label>
+              <label class="check-row"><input type="checkbox" id="chk-force-relay"> 强制走服务器加密中继 (跳过 P2P 直连)</label>
             </div>
 
             <button type="submit" id="btn-connect" class="btn-primary" style="width:100%;">立即连接</button>
@@ -710,7 +710,7 @@
         <div class="tablist" role="tablist" aria-label="设备与服务器管理">
           <button type="button" class="tab-btn" role="tab" id="tab-favorites" aria-selected="true" aria-controls="panel-favorites">地址簿收藏</button>
           <button type="button" class="tab-btn" role="tab" id="tab-recents" aria-selected="false" aria-controls="panel-recents">最近连接</button>
-          <button type="button" class="tab-btn" role="tab" id="tab-server" aria-selected="false" aria-controls="panel-server">VPS 服务器配置</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-server" aria-selected="false" aria-controls="panel-server">服务器与区域分流</button>
         </div>
 
         <div id="panel-favorites" role="tabpanel" aria-labelledby="tab-favorites">
@@ -757,29 +757,78 @@
         </div>
 
         <div id="panel-server" role="tabpanel" aria-labelledby="tab-server" class="hidden">
+          <div id="routing-summary" class="pass-row" role="status" style="margin-bottom:14px;">
+            <div>
+              <div id="routing-active-line" style="font-weight:600;color:var(--text);">当前节点: 正在检测...</div>
+              <div id="routing-reason-line" class="meta-note">根据网络所属区域自动分流：中国大陆走 VPS 服务端，大陆以外地区走 Google 海外服务端。</div>
+            </div>
+            <span id="routing-standby-badge" class="badge hidden">跨区互通已就绪</span>
+          </div>
+
           <form id="server-form">
-            <div class="server-grid">
-              <div class="field">
-                <label for="cfg-id-server">ID 信令服务器 (hbbs)</label>
-                <input id="cfg-id-server" type="text" placeholder="vps.example.com:21116">
+            <fieldset class="mode-fieldset">
+              <legend>区域分流策略</legend>
+              <label class="check-row"><input type="radio" name="cfg-region-mode" value="auto" checked> 智能分流 (大陆走 VPS / 海外走 Google)</label>
+              <label class="check-row"><input type="radio" name="cfg-region-mode" value="cn"> 固定大陆节点 (VPS)</label>
+              <label class="check-row"><input type="radio" name="cfg-region-mode" value="global"> 固定海外节点 (Google)</label>
+              <label class="check-row"><input type="radio" name="cfg-region-mode" value="custom"> 自定义单服务器</label>
+            </fieldset>
+
+            <div id="group-dual-nodes" class="server-grid" style="margin-bottom:12px;">
+              <div class="pass-row" style="display:block;margin-bottom:0;">
+                <div style="font-weight:700;margin-bottom:10px;color:#7ee8db;">中国大陆服务端 (VPS)</div>
+                <div class="field">
+                  <label for="cfg-cn-server">大陆 ID 信令地址 (hbbs)</label>
+                  <input id="cfg-cn-server" type="text" placeholder="1.15.248.178:21116">
+                </div>
+                <div class="field">
+                  <label for="cfg-cn-relay">大陆中继地址 (hbbr，可留空自动推断)</label>
+                  <input id="cfg-cn-relay" type="text" placeholder="1.15.248.178:21117">
+                </div>
+                <div class="field" style="margin-bottom:0;">
+                  <label for="cfg-cn-key">大陆 VPS Ed25519 公钥</label>
+                  <input id="cfg-cn-key" type="text" placeholder="Base64 公钥">
+                </div>
               </div>
-              <div class="field">
-                <label for="cfg-relay-server">中继服务器 (hbbr，可选留空自动推断)</label>
-                <input id="cfg-relay-server" type="text" placeholder="vps.example.com:21117">
+
+              <div class="pass-row" style="display:block;margin-bottom:0;">
+                <div style="font-weight:700;margin-bottom:10px;color:#7ee8db;">海外全球服务端 (Google)</div>
+                <div class="field">
+                  <label for="cfg-global-server">海外 Google 服务端地址 (HTTPS / WSS)</label>
+                  <input id="cfg-global-server" type="text" placeholder="https://pulsedesk-global-yyl5aq42ua-uw.a.run.app">
+                </div>
+                <div class="field" style="margin-bottom:0;">
+                  <label for="cfg-global-key">海外服务端 Ed25519 公钥 (TLS 证书校验模式可留空)</label>
+                  <input id="cfg-global-key" type="text" placeholder="可选 Base64 公钥">
+                </div>
               </div>
             </div>
-            <div class="field">
-              <label for="cfg-server-key">VPS Ed25519 公钥 (id_ed25519.pub 内容)</label>
-              <input id="cfg-server-key" type="text" placeholder="Base64 公钥，用于校验 VPS 签名与防中间人劫持">
+
+            <div id="group-custom-node" class="hidden" style="margin-bottom:12px;">
+              <div class="server-grid">
+                <div class="field">
+                  <label for="cfg-id-server">自定义 ID 信令服务器 (hbbs 或 HTTPS)</label>
+                  <input id="cfg-id-server" type="text" placeholder="vps.example.com:21116">
+                </div>
+                <div class="field">
+                  <label for="cfg-relay-server">自定义中继服务器 (hbbr，可选)</label>
+                  <input id="cfg-relay-server" type="text" placeholder="vps.example.com:21117">
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:0;">
+                <label for="cfg-server-key">自定义服务器 Ed25519 公钥</label>
+                <input id="cfg-server-key" type="text" placeholder="Base64 公钥">
+              </div>
             </div>
+
             <div class="field">
               <label for="cfg-fixed-pass">本机固定访问密码 (可选，仅驻留内存不落盘)</label>
               <input id="cfg-fixed-pass" type="password" autocomplete="new-password" placeholder="留空则保持当前设置；输入新值立即生效">
             </div>
             <div class="field">
-              <label class="check-row"><input type="checkbox" id="cfg-always-relay"> 默认所有连接强制走 VPS 加密中继</label>
+              <label class="check-row"><input type="checkbox" id="cfg-always-relay"> 默认所有连接强制走服务器加密中继</label>
             </div>
-            <button type="submit" class="btn-primary">保存并重连</button>
+            <button type="submit" class="btn-primary">保存分流配置并重连</button>
           </form>
         </div>
       </section>

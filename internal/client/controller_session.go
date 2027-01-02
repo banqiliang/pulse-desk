@@ -18,6 +18,7 @@ type ControllerSession struct {
 	TargetID     string
 	Mode         string
 	Transport    string // "lan" | "p2p" | "relay"
+	ViaNode      string // "cn" | "global" | "custom"
 	HostInfo     map[string]any
 	econn        *protocol.EncryptedConn
 	tunnels      *TunnelController
@@ -136,6 +137,7 @@ func (cs *ControllerSession) readLoop() {
 type ControllerManager struct {
 	cfgStore *ConfigStore
 	rc       *RendezvousClient
+	host     *HostEngine
 	mu       sync.Mutex
 	sessions map[string]*ControllerSession
 }
@@ -146,6 +148,40 @@ func NewControllerManager(cfgStore *ConfigStore, rc *RendezvousClient) *Controll
 		rc:       rc,
 		sessions: make(map[string]*ControllerSession),
 	}
+}
+
+func NewControllerManagerWithHost(cfgStore *ConfigStore, host *HostEngine) *ControllerManager {
+	var rc *RendezvousClient
+	if host != nil {
+		rc = host.Rendezvous()
+	}
+	return &ControllerManager{
+		cfgStore: cfgStore,
+		rc:       rc,
+		host:     host,
+		sessions: make(map[string]*ControllerSession),
+	}
+}
+
+func shouldTrySecondaryNode(res protocol.ConnectRes, err error) bool {
+	if err == nil {
+		return false
+	}
+	if res.Code == "ID_NOT_FOUND" || res.Code == "PEER_OFFLINE" {
+		return true
+	}
+	if res.Code == "BAD_KEY" {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "未找到") ||
+		strings.Contains(s, "不在线") ||
+		strings.Contains(s, "未在线") ||
+		strings.Contains(s, "不存在") ||
+		strings.Contains(s, "未连接") ||
+		strings.Contains(s, "超时") ||
+		strings.Contains(s, "offline") ||
+		strings.Contains(s, "not found")
 }
 
 func (cm *ControllerManager) Connect(targetID, password, mode string, forceRelay bool) (*ControllerSession, error) {
@@ -162,7 +198,43 @@ func (cm *ControllerManager) Connect(targetID, password, mode string, forceRelay
 
 	cfg := cm.cfgStore.Config()
 	effectiveForceRelay := forceRelay || cfg.AlwaysRelay
-	res, err := cm.rc.RequestConnect(nid, effectiveForceRelay)
+
+	activeRC := cm.rc
+	var ep ServerEndpoint
+	if cm.host != nil {
+		activeRC = cm.host.Rendezvous()
+		ep = cm.host.PrimaryEndpoint()
+	} else {
+		_, srv, rel, _, _, _ := cm.rc.State()
+		ep = ServerEndpoint{
+			Node:        "custom",
+			IDServer:    firstNonEmpty(srv, cfg.IDServer),
+			RelayServer: firstNonEmpty(rel, cfg.RelayServer),
+			ServerKey:   cfg.ServerKey,
+		}
+	}
+
+	res, err := activeRC.RequestConnect(nid, effectiveForceRelay)
+	if err != nil && cm.host != nil && shouldTrySecondaryNode(res, err) {
+		if sec := cm.host.SecondaryEndpoint(); sec != nil && sec.IDServer != "" && sec.IDServer != ep.IDServer {
+			var res2 protocol.ConnectRes
+			var err2 error
+			if stby := cm.host.StandbyRendezvous(); stby != nil {
+				if stConn, _, _, _, _, _ := stby.State(); stConn {
+					res2, err2 = stby.RequestConnect(nid, effectiveForceRelay)
+				} else {
+					res2, err2 = RequestConnectOneShot(*sec, nid, effectiveForceRelay)
+				}
+			} else {
+				res2, err2 = RequestConnectOneShot(*sec, nid, effectiveForceRelay)
+			}
+			if err2 == nil {
+				res = res2
+				err = nil
+				ep = *sec
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -182,9 +254,8 @@ func (cm *ControllerManager) Connect(targetID, password, mode string, forceRelay
 	}
 
 	if rawConn == nil {
-		idHost, _ := parseServerHostPort(cfg.IDServer, 21116)
-		relayAddr := resolveRelayAddr(res.RelayServer, cfg.RelayServer, idHost)
-		c, rerr := dialRelayAndJoin(relayAddr, cfg.ServerKey, res.SessionUUID)
+		relayAddr := resolveRelayAddr(res.RelayServer, ep.RelayServer, ep.IDServer)
+		c, rerr := dialRelayAndJoin(relayAddr, ep.ServerKey, res.SessionUUID)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -192,7 +263,7 @@ func (cm *ControllerManager) Connect(targetID, password, mode string, forceRelay
 		transport = "relay"
 	}
 
-	serverPub := parseServerEdPub(cfg.ServerKey)
+	serverPub := parseServerEdPub(ep.ServerKey)
 	econn, transcript, passSalt, err := protocol.HandshakeAsController(rawConn, nid, serverPub)
 	if err != nil {
 		_ = rawConn.Close()
@@ -243,6 +314,7 @@ func (cm *ControllerManager) Connect(targetID, password, mode string, forceRelay
 		TargetID:  nid,
 		Mode:      mode,
 		Transport: transport,
+		ViaNode:   ep.Node,
 		HostInfo:  authEnv.Payload,
 		econn:     econn,
 	}

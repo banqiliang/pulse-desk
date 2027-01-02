@@ -77,13 +77,15 @@ type failBucket struct {
 }
 
 type HostEngine struct {
-	cfgStore *ConfigStore
-	id       Identity
-	rc       *RendezvousClient
-	capturer *ScreenCapturer
-	directLn net.Listener
+	cfgStore  *ConfigStore
+	id        Identity
+	rc        *RendezvousClient
+	standbyRC *RendezvousClient
+	capturer  *ScreenCapturer
+	directLn  net.Listener
 
 	mu            sync.Mutex
+	decision      GeoDecision
 	tempPass      string
 	fixedPass     string
 	viewOnly      bool
@@ -146,10 +148,17 @@ func NewHostEngine(opts HostOptions, cfgStore *ConfigStore) (*HostEngine, error)
 	he.rc = NewRendezvousClient(
 		he.id,
 		actualPort,
-		he.handleIncomingPush,
+		func(inc protocol.IncomingSessionPush) {
+			he.handleIncomingFromNode(inc, true)
+		},
 		func(connected bool, natType string, cert []byte, errMsg string) {
+			ep := he.PrimaryEndpoint()
+			label := ep.Label
+			if label == "" {
+				label = "信令服务器"
+			}
 			if connected {
-				he.logEvent("ok", "已连接至 VPS 信令服务器 (NAT: "+natType+")")
+				he.logEvent("ok", fmt.Sprintf("已接入 %s (通道: %s)", label, natType))
 			} else if errMsg != "" {
 				he.logEvent("warn", errMsg)
 			}
@@ -157,13 +166,48 @@ func NewHostEngine(opts HostOptions, cfgStore *ConfigStore) (*HostEngine, error)
 		},
 	)
 
+	he.standbyRC = NewRendezvousClient(
+		he.id,
+		actualPort,
+		func(inc protocol.IncomingSessionPush) {
+			he.handleIncomingFromNode(inc, false)
+		},
+		func(connected bool, natType string, cert []byte, errMsg string) {
+			if connected {
+				if sec := he.SecondaryEndpoint(); sec != nil && sec.ShortLabel != "" {
+					he.logEvent("info", fmt.Sprintf("跨区互通待命节点已就绪 (%s)", sec.ShortLabel))
+				}
+			}
+			he.notify()
+		},
+	)
+
 	go he.acceptDirectLoop()
-	cfg := cfgStore.Config()
-	if cfg.IDServer != "" {
-		he.rc.Start(cfg.IDServer, cfg.RelayServer, cfg.ServerKey)
-	}
 	he.logEvent("info", fmt.Sprintf("本机直连监听端口 %d · 识别码 %s", actualPort, protocol.FormatID(he.id.ID)))
+	he.applyRouting()
 	return he, nil
+}
+
+func (he *HostEngine) applyRouting() {
+	cfg := he.cfgStore.Config()
+	dec := ResolveGeoRouting(cfg)
+
+	he.mu.Lock()
+	he.decision = dec
+	he.mu.Unlock()
+
+	he.rc.Stop()
+	he.standbyRC.Stop()
+
+	if dec.Primary.IDServer != "" {
+		if dec.Reason != "" {
+			he.logEvent("info", dec.Reason)
+		}
+		he.rc.Start(dec.Primary.IDServer, dec.Primary.RelayServer, dec.Primary.ServerKey)
+	}
+	if dec.EnableStandby && dec.Secondary != nil && dec.Secondary.IDServer != "" && dec.Secondary.IDServer != dec.Primary.IDServer {
+		he.standbyRC.Start(dec.Secondary.IDServer, dec.Secondary.RelayServer, dec.Secondary.ServerKey)
+	}
 }
 
 func (he *HostEngine) SetOnStateChange(fn func()) {
@@ -192,6 +236,72 @@ func (he *HostEngine) Rendezvous() *RendezvousClient {
 	return he.rc
 }
 
+func (he *HostEngine) StandbyRendezvous() *RendezvousClient {
+	return he.standbyRC
+}
+
+func (he *HostEngine) PrimaryEndpoint() ServerEndpoint {
+	he.mu.Lock()
+	defer he.mu.Unlock()
+	return he.decision.Primary
+}
+
+func (he *HostEngine) SecondaryEndpoint() *ServerEndpoint {
+	he.mu.Lock()
+	defer he.mu.Unlock()
+	if he.decision.Secondary == nil {
+		return nil
+	}
+	cp := *he.decision.Secondary
+	return &cp
+}
+
+func (he *HostEngine) QueryOnlineMerged(ids []string) ([]bool, error) {
+	if len(ids) == 0 {
+		return []bool{}, nil
+	}
+	type qRes struct {
+		online []bool
+		err    error
+	}
+	primCh := make(chan qRes, 1)
+	go func() {
+		on, err := he.rc.OnlineQuery(ids)
+		primCh <- qRes{online: on, err: err}
+	}()
+
+	var stbyCh chan qRes
+	if he.standbyRC != nil {
+		stConn, _, _, _, _, _ := he.standbyRC.State()
+		if stConn {
+			stbyCh = make(chan qRes, 1)
+			go func() {
+				on, err := he.standbyRC.OnlineQuery(ids)
+				stbyCh <- qRes{online: on, err: err}
+			}()
+		}
+	}
+
+	p := <-primCh
+	var s qRes
+	if stbyCh != nil {
+		s = <-stbyCh
+	}
+	if p.err != nil && (stbyCh == nil || s.err != nil) {
+		return nil, p.err
+	}
+	merged := make([]bool, len(ids))
+	for i := range ids {
+		if i < len(p.online) && p.online[i] {
+			merged[i] = true
+		}
+		if i < len(s.online) && s.online[i] {
+			merged[i] = true
+		}
+	}
+	return merged, nil
+}
+
 func (he *HostEngine) Identity() Identity {
 	return he.id
 }
@@ -207,11 +317,17 @@ func (he *HostEngine) logEvent(level, msg string) {
 
 func (he *HostEngine) StatusSnapshot() map[string]any {
 	connected, srv, relay, natType, lastErr, _ := he.rc.State()
+	var standbyConnected bool
+	var standbySrv string
+	if he.standbyRC != nil {
+		standbyConnected, standbySrv, _, _, _, _ = he.standbyRC.State()
+	}
 	cfg := he.cfgStore.Config()
 
 	he.mu.Lock()
 	defer he.mu.Unlock()
 
+	dec := he.decision
 	active := make([]map[string]any, 0, len(he.sessions))
 	for _, s := range he.sessions {
 		active = append(active, map[string]any{
@@ -224,34 +340,53 @@ func (he *HostEngine) StatusSnapshot() map[string]any {
 	acts := append([]ActivityEntry{}, he.activities...)
 
 	return map[string]any{
-		"deviceId":        he.id.ID,
-		"deviceIdDisplay": protocol.FormatID(he.id.ID),
-		"hostname":        he.hostname,
-		"os":              runtime.GOOS,
-		"arch":            runtime.GOARCH,
-		"captureMode":     he.capturer.Mode(),
-		"directPort":      he.DirectPort(),
-		"tempPass":        he.tempPass,
-		"hasFixedPass":    he.fixedPass != "",
-		"viewOnly":        he.viewOnly,
-		"paused":          he.paused,
-		"allowTerminal":   he.allowTerminal,
-		"allowTunnel":     he.allowTunnel,
-		"allowFullFs":     he.allowFullFS,
-		"rootDir":         he.rootDir,
-		"fps":             he.defaultFPS,
-		"quality":         he.defaultQual,
-		"serverConnected": connected,
-		"idServer":        srv,
-		"relayServer":     relay,
-		"serverKey":       cfg.ServerKey,
-		"alwaysRelay":     cfg.AlwaysRelay,
-		"natType":         natType,
-		"serverError":     lastErr,
-		"activeSessions":  active,
-		"activities":      acts,
-		"favorites":       cfg.Favorites,
-		"recents":         cfg.Recents,
+		"deviceId":          he.id.ID,
+		"deviceIdDisplay":   protocol.FormatID(he.id.ID),
+		"hostname":          he.hostname,
+		"os":                runtime.GOOS,
+		"arch":              runtime.GOARCH,
+		"captureMode":       he.capturer.Mode(),
+		"directPort":        he.DirectPort(),
+		"tempPass":          he.tempPass,
+		"hasFixedPass":      he.fixedPass != "",
+		"viewOnly":          he.viewOnly,
+		"paused":            he.paused,
+		"allowTerminal":     he.allowTerminal,
+		"allowTunnel":       he.allowTunnel,
+		"allowFullFs":       he.allowFullFS,
+		"rootDir":           he.rootDir,
+		"fps":               he.defaultFPS,
+		"quality":           he.defaultQual,
+		"serverConnected":   connected,
+		"idServer":          srv,
+		"relayServer":       relay,
+		"serverKey":         dec.Primary.ServerKey,
+		"alwaysRelay":       cfg.AlwaysRelay,
+		"natType":           natType,
+		"serverError":       lastErr,
+		"regionMode":        dec.Mode,
+		"activeNode":        dec.Primary.Node,
+		"activeNodeLabel":   dec.Primary.Label,
+		"activeNodeShort":   dec.Primary.ShortLabel,
+		"detectedRegion":    dec.DetectedRegion,
+		"observedIp":        dec.ObservedIP,
+		"regionReason":      dec.Reason,
+		"standbyEnabled":    dec.EnableStandby,
+		"standbyConnected":  standbyConnected,
+		"standbyServer":     standbySrv,
+		"cnServer":          cfg.CNServer,
+		"cnRelay":           cfg.CNRelay,
+		"cnKey":             cfg.CNKey,
+		"globalServer":      cfg.GlobalServer,
+		"globalRelay":       cfg.GlobalRelay,
+		"globalKey":         cfg.GlobalKey,
+		"customIdServer":    cfg.IDServer,
+		"customRelayServer": cfg.RelayServer,
+		"customServerKey":   cfg.ServerKey,
+		"activeSessions":    active,
+		"activities":        acts,
+		"favorites":         cfg.Favorites,
+		"recents":           cfg.Recents,
 	}
 }
 
@@ -341,23 +476,34 @@ func (he *HostEngine) KickAll(reason string) int {
 	return len(list)
 }
 
-func (he *HostEngine) UpdateServerConfig(idServer, relayServer, serverKey string, alwaysRelay bool, fixedPass *string) {
-	if fixedPass != nil {
-		he.SetFixedPass(*fixedPass)
+func (he *HostEngine) UpdateRoutingConfig(up RoutingUpdate) {
+	if up.FixedPass != nil {
+		he.SetFixedPass(*up.FixedPass)
 	}
-	cfg := he.cfgStore.UpdateServer(idServer, relayServer, serverKey, alwaysRelay)
-	he.rc.Stop()
-	if cfg.IDServer != "" {
-		he.rc.Start(cfg.IDServer, cfg.RelayServer, cfg.ServerKey)
-	}
-	he.logEvent("info", "已保存 VPS 服务器配置并重新连接")
+	he.cfgStore.UpdateRouting(up)
+	he.applyRouting()
+	he.logEvent("info", "已保存服务器与区域分流配置并重新连接")
 	he.notify()
+}
+
+func (he *HostEngine) UpdateServerConfig(idServer, relayServer, serverKey string, alwaysRelay bool, fixedPass *string) {
+	he.UpdateRoutingConfig(RoutingUpdate{
+		RegionMode:  "custom",
+		IDServer:    idServer,
+		RelayServer: relayServer,
+		ServerKey:   serverKey,
+		AlwaysRelay: alwaysRelay,
+		FixedPass:   fixedPass,
+	})
 }
 
 func (he *HostEngine) Stop() {
 	he.stopOnce.Do(func() {
 		he.KickAll("被控端程序已退出")
 		he.rc.Stop()
+		if he.standbyRC != nil {
+			he.standbyRC.Stop()
+		}
 		if he.directLn != nil {
 			_ = he.directLn.Close()
 		}
@@ -373,24 +519,33 @@ func (he *HostEngine) acceptDirectLoop() {
 		if err != nil {
 			return
 		}
-		go he.servePeerConn(conn, "direct")
+		go he.servePeerConnWithSource(conn, "direct", true)
 	}
 }
 
-func (he *HostEngine) handleIncomingPush(inc protocol.IncomingSessionPush) {
-	_, srv, cfgRelay, _, _, _ := he.rc.State()
-	idHost, _ := parseServerHostPort(srv, 21116)
-	relayAddr := resolveRelayAddr(inc.RelayServer, cfgRelay, idHost)
-	cfg := he.cfgStore.Config()
-	conn, err := dialRelayAndJoin(relayAddr, cfg.ServerKey, inc.SessionUUID)
+func (he *HostEngine) handleIncomingFromNode(inc protocol.IncomingSessionPush, fromPrimary bool) {
+	var ep ServerEndpoint
+	if fromPrimary {
+		ep = he.PrimaryEndpoint()
+	} else if sec := he.SecondaryEndpoint(); sec != nil {
+		ep = *sec
+	} else {
+		return
+	}
+	relayAddr := resolveRelayAddr(inc.RelayServer, ep.RelayServer, ep.IDServer)
+	conn, err := dialRelayAndJoin(relayAddr, ep.ServerKey, inc.SessionUUID)
 	if err != nil {
 		// Silent drop when controller succeeded via direct LAN/P2P instead
 		if inc.Mode == "relay" {
-			log.Printf("[host] relay join failed: %v", err)
+			log.Printf("[host] relay join failed (%s): %v", ep.Node, err)
 		}
 		return
 	}
-	he.servePeerConn(conn, "relay")
+	transport := "relay"
+	if ep.Node == "global" || ep.Node == "cn" {
+		transport = "relay:" + ep.Node
+	}
+	he.servePeerConnWithSource(conn, transport, fromPrimary)
 }
 
 func (he *HostEngine) isLocked(ip string) bool {
@@ -425,12 +580,43 @@ func (he *HostEngine) clearFail(ip string) {
 	he.mu.Unlock()
 }
 
-func (he *HostEngine) servePeerConn(raw net.Conn, transport string) {
+func (he *HostEngine) collectServerCerts(preferPrimary bool) ([]byte, [][]byte) {
+	_, _, _, _, _, primCert := he.rc.State()
+	var stbyCert []byte
+	if he.standbyRC != nil {
+		_, _, _, _, _, stbyCert = he.standbyRC.State()
+	}
+	var list [][]byte
+	if preferPrimary {
+		if len(primCert) > 0 {
+			list = append(list, primCert)
+		}
+		if len(stbyCert) > 0 {
+			list = append(list, stbyCert)
+		}
+	} else {
+		if len(stbyCert) > 0 {
+			list = append(list, stbyCert)
+		}
+		if len(primCert) > 0 {
+			list = append(list, primCert)
+		}
+	}
+	if len(list) == 0 {
+		return nil, nil
+	}
+	return list[0], list[1:]
+}
+
+func (he *HostEngine) servePeerConnWithSource(raw net.Conn, transport string, preferPrimary bool) {
 	remoteIP, _, _ := net.SplitHostPort(raw.RemoteAddr().String())
-	_, _, _, _, _, signedCert := he.rc.State()
+	if remoteIP == "" {
+		remoteIP = raw.RemoteAddr().String()
+	}
+	primaryCert, altCerts := he.collectServerCerts(preferPrimary)
 
 	passSalt := protocol.RandomBytes(16)
-	econn, transcript, err := protocol.HandshakeAsHost(raw, he.id.ID, he.id.PrivateKey(), signedCert, passSalt)
+	econn, transcript, err := protocol.HandshakeAsHostWithAltCerts(raw, he.id.ID, he.id.PrivateKey(), primaryCert, altCerts, passSalt)
 	if err != nil {
 		_ = raw.Close()
 		return

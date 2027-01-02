@@ -97,31 +97,38 @@ async function main() {
 
     const hbbsBin = path.join(SERVER_DIR, "pulsedesk-hbbs");
     const hbbrBin = path.join(SERVER_DIR, "pulsedesk-hbbr");
+    const cloudBin = path.join(SERVER_DIR, "pulsedesk-cloud");
     const utilsBin = path.join(SERVER_DIR, "pulsedesk-utils");
     const clientBin = path.join(CLIENT_DIR, "pulsedesk");
 
-    // 2. Generate real VPS Ed25519 key pair
+    // 2. Generate real Mainland VPS Ed25519 key pair
     execFileSync(utilsBin, ["genkey", "-data", DATA_DIR], { stdio: "inherit" });
     const serverPubKey = fs.readFileSync(path.join(DATA_DIR, "id_ed25519.pub"), "utf8").trim();
     assert(serverPubKey.length > 30, "serverPubKey invalid");
 
-    // 3. Start real hbbs & hbbr
-    console.log("[e2e] launching real hbbs + hbbr...");
+    // 3. Start real Mainland VPS hbbs & hbbr + Overseas Google Cloud pulsedesk-cloud
+    console.log("[e2e] launching real Mainland hbbs + hbbr AND Overseas pulsedesk-cloud...");
     const hbbs = track("hbbs", spawn(hbbsBin, ["-k", "_", "-data", DATA_DIR, "-admin", "127.0.0.1:21114"]));
     await waitForLine(hbbs, /\[hbbs\] started/);
     const hbbr = track("hbbr", spawn(hbbrBin, ["-k", "_", "-data", DATA_DIR]));
     await waitForLine(hbbr, /\[hbbr\] blind relay started/);
 
-    // 4. Run pulsedesk-utils doctor 127.0.0.1
-    const doctorOut = execFileSync(utilsBin, ["doctor", "127.0.0.1"], { encoding: "utf8" });
-    console.log(doctorOut.trim());
-    assert(doctorOut.includes("ALL CHECKS PASSED"), "doctor failed");
+    const cloud = track("cloud", spawn(cloudBin, ["-b", "127.0.0.1", "-p", "28080", "-data", path.join(TMP, "cloud-data"), "-region", "global"]));
+    await waitForLine(cloud, /\[pulsedesk-cloud\] listening on/);
+
+    // 4. Run pulsedesk-utils doctor against BOTH Mainland TCP/UDP server AND Overseas HTTP/WS server
+    const doctorVPS = execFileSync(utilsBin, ["doctor", "127.0.0.1"], { encoding: "utf8" });
+    console.log(doctorVPS.trim());
+    assert(doctorVPS.includes("ALL CHECKS PASSED"), "VPS doctor failed");
+
+    const doctorCloud = execFileSync(utilsBin, ["doctor", "http://127.0.0.1:28080"], { encoding: "utf8" });
+    console.log(doctorCloud.trim());
+    assert(doctorCloud.includes("ALL CHECKS PASSED"), "Cloud doctor failed");
 
     // 5. Start Xvfb :97 so host captures a REAL X11 desktop (1024x768)
     console.log("[e2e] launching Xvfb :97...");
     const xvfb = track("xvfb", spawn("Xvfb", [":97", "-screen", "0", "1024x768x24", "-nolisten", "tcp"]));
     await new Promise((r) => setTimeout(r, 800));
-    // Paint a non-black root background if xsetroot exists (otherwise Xvfb still returns valid 1024x768 X11 frames)
     try { execFileSync("xsetroot", ["-display", ":97", "-solid", "#124e52"]); } catch (_) {}
 
     // Local HTTP backend server to verify E2EE TCP port tunnel
@@ -132,31 +139,37 @@ async function main() {
     await new Promise((r) => backendSrv.listen(0, "127.0.0.1", r));
     const backendPort = backendSrv.address().port;
 
-    // 6. Start real Host pulsedesk (--allow-terminal --allow-tunnel)
-    console.log("[e2e] launching real host pulsedesk...");
+    // 6. Start real Overseas Host pulsedesk (--region auto + non-Mainland IP -> auto-routes to pulsedesk-cloud + CN standby!)
+    console.log("[e2e] launching real Overseas host pulsedesk (auto -> Google Cloud node)...");
     const hostProc = track("host", spawn(clientBin, [
-      "--server", "127.0.0.1:21116",
-      "--key", serverPubKey,
+      "--region", "auto",
+      "--cn-server", "127.0.0.1:21116",
+      "--cn-relay", "127.0.0.1:21117",
+      "--cn-key", serverPubKey,
+      "--global-server", "http://127.0.0.1:28080",
       "--root", HOST_ROOT,
       "--direct-port", "0",
       "--allow-terminal",
       "--allow-tunnel",
       "--ephemeral",
       "--no-browser",
-    ], { env: { ...process.env, DISPLAY: ":97" } }));
+    ], { env: { ...process.env, DISPLAY: ":97", PULSEDESK_FORCE_GEO_IP: "136.119.14.4" } }));
     const hostStart = await waitForLine(hostProc, /本地控制台:\s*(http:\/\/127\.0\.0\.1:\d+\/#token=[a-f0-9]+)/);
     const hostURL = hostStart.match[1];
     await new Promise((r) => setTimeout(r, 500));
 
-    // 7. Start real Controller pulsedesk
-    console.log("[e2e] launching real controller pulsedesk...");
+    // 7. Start real Mainland Controller pulsedesk (--region auto + Mainland IP -> auto-routes to Mainland VPS!)
+    console.log("[e2e] launching real Mainland controller pulsedesk (auto -> Mainland VPS node)...");
     const ctrlProc = track("controller", spawn(clientBin, [
-      "--server", "127.0.0.1:21116",
-      "--key", serverPubKey,
+      "--region", "auto",
+      "--cn-server", "127.0.0.1:21116",
+      "--cn-relay", "127.0.0.1:21117",
+      "--cn-key", serverPubKey,
+      "--global-server", "http://127.0.0.1:28080",
       "--direct-port", "0",
       "--ephemeral",
       "--no-browser",
-    ]));
+    ], { env: { ...process.env, PULSEDESK_FORCE_GEO_IP: "1.15.248.178" } }));
     const ctrlStart = await waitForLine(ctrlProc, /本地控制台:\s*(http:\/\/127\.0\.0\.1:\d+\/#token=[a-f0-9]+)/);
     const ctrlURL = ctrlStart.match[1];
 
@@ -181,30 +194,38 @@ async function main() {
     await hostPage.goto(hostURL, { waitUntil: "networkidle" });
     await ctrlPage.goto(ctrlURL, { waitUntil: "networkidle" });
 
-    // Wait for both to show VPS connected
-    await hostPage.waitForFunction(() => document.getElementById("vps-badge")?.textContent?.includes("已连接 VPS"), { timeout: 10000 });
-    await ctrlPage.waitForFunction(() => document.getElementById("vps-badge")?.textContent?.includes("已连接 VPS"), { timeout: 10000 });
+    // Wait for Overseas Host -> 海外节点 (Google) + 跨区互通, and Mainland Controller -> 大陆节点 (VPS)
+    await hostPage.waitForFunction(() => {
+      const t = document.getElementById("vps-badge")?.textContent || "";
+      return t.includes("已连接") && t.includes("海外节点 (Google)") && t.includes("跨区互通");
+    }, { timeout: 10000 });
+    await ctrlPage.waitForFunction(() => {
+      const t = document.getElementById("vps-badge")?.textContent || "";
+      return t.includes("已连接") && t.includes("大陆节点 (VPS)");
+    }, { timeout: 10000 });
 
     const hostID = (await hostPage.textContent("#my-id-btn")).replace(/\s+/g, "");
     const hostPass = (await hostPage.textContent("#my-temp-pass")).trim();
-    console.log(`[e2e] host ID=${hostID} pass=${hostPass}`);
+    console.log(`[e2e] Overseas host ID=${hostID} pass=${hostPass}`);
 
-    // Axe accessibility audit on cockpit view
+    // Open server & region routing tab on hostPage and run Axe accessibility audit!
+    await hostPage.click("#tab-server");
+    await hostPage.waitForSelector("#panel-server:not(.hidden)", { timeout: 4000 });
     const axeHost = await new AxeBuilder({ page: hostPage }).analyze();
     const seriousHost = axeHost.violations.filter((v) => v.impact === "critical" || v.impact === "serious");
     assert(seriousHost.length === 0, `host axe violations: ${JSON.stringify(seriousHost.map((v) => ({ id: v.id, nodes: v.nodes.length })))}`);
 
-    // Test Address Book live online dot!
+    // Test Address Book live online dot across Mainland -> Overseas!
     await ctrlPage.fill("#fav-id", hostID);
-    await ctrlPage.fill("#fav-alias", "测试主机");
+    await ctrlPage.fill("#fav-alias", "海外测试主机");
     await ctrlPage.click('#fav-form button[type="submit"]');
     await ctrlPage.waitForFunction(() => document.querySelector("#fav-tbody")?.textContent?.includes("在线"), { timeout: 8000 });
-    console.log("[e2e] address book live online dot verified!");
+    console.log("[e2e] cross-region address book live online dot verified!");
 
     // Save cockpit screenshot
-    await ctrlPage.screenshot({ path: path.join(ROOT, "tests/e2e/cockpit.png") });
+    await hostPage.screenshot({ path: path.join(ROOT, "tests/e2e/cockpit.png") });
 
-    // Connect with FORCED RELAY through hbbr!
+    // Connect from Mainland Controller -> Overseas Host with FORCED RELAY!
     await ctrlPage.fill("#target-id", hostID);
     await ctrlPage.fill("#target-pass", hostPass);
     await ctrlPage.check("#chk-force-relay");
@@ -212,8 +233,8 @@ async function main() {
 
     await ctrlPage.waitForSelector("#session-view:not(.hidden)", { timeout: 10000 });
     const badge = (await ctrlPage.textContent("#transport-badge")).trim();
-    assert(badge === "VPS 加密中继 · E2EE", `expected forced relay badge, got: ${badge}`);
-    console.log(`[e2e] connected with badge: ${badge}`);
+    assert(badge === "大陆加密中继 (VPS) · E2EE", `expected Mainland VPS relay badge, got: ${badge}`);
+    console.log(`[e2e] cross-region connected with badge: ${badge}`);
 
     // Verify real X11 1024x768 screen frame arrived on canvas
     await ctrlPage.waitForFunction(() => {

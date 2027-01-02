@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,20 +16,40 @@ import (
 
 // Optionally baked at build time via -ldflags
 var (
-	version       = "1.0.0"
-	defaultServer = ""
-	defaultRelay  = ""
-	defaultKey    = ""
+	version             = "1.1.0"
+	defaultServer       = ""
+	defaultRelay        = ""
+	defaultKey          = ""
+	defaultCNServer     = ""
+	defaultCNRelay      = ""
+	defaultCNKey        = ""
+	defaultGlobalServer = ""
+	defaultGlobalRelay  = ""
+	defaultGlobalKey    = ""
 )
 
+func firstDef(a, b string) string {
+	if s := strings.TrimSpace(a); s != "" {
+		return s
+	}
+	return strings.TrimSpace(b)
+}
+
 func main() {
-	server := flag.String("server", defaultServer, "VPS hbbs ID server host or host:port")
-	relay := flag.String("relay", defaultRelay, "Optional VPS hbbr relay host:port override")
-	key := flag.String("key", defaultKey, "VPS Ed25519 public key (base64)")
+	region := flag.String("region", "", "Server routing mode: auto (CN->VPS, Overseas->Google), cn, global, or custom")
+	cnServer := flag.String("cn-server", firstDef(defaultCNServer, defaultServer), "Mainland China VPS hbbs server host:port")
+	cnRelay := flag.String("cn-relay", firstDef(defaultCNRelay, defaultRelay), "Mainland China VPS hbbr relay host:port")
+	cnKey := flag.String("cn-key", firstDef(defaultCNKey, defaultKey), "Mainland China VPS Ed25519 public key (base64)")
+	globalServer := flag.String("global-server", defaultGlobalServer, "Overseas Google Cloud server URL (https://... or wss://...)")
+	globalRelay := flag.String("global-relay", defaultGlobalRelay, "Optional Overseas relay override")
+	globalKey := flag.String("global-key", defaultGlobalKey, "Optional Overseas Ed25519 public key (base64)")
+	server := flag.String("server", defaultServer, "Custom single hbbs ID server override (sets region=custom when passed)")
+	relay := flag.String("relay", defaultRelay, "Optional custom hbbr relay override")
+	key := flag.String("key", defaultKey, "Custom server Ed25519 public key (base64)")
 	password := flag.String("password", "", "Optional fixed unattended password (kept in memory only)")
 	root := flag.String("root", "", "File manager sandbox root directory (defaults to home)")
 	directPort := flag.Int("direct-port", 21118, "Local TCP direct/P2P listener port (0 for random)")
-	alwaysRelay := flag.Bool("always-relay", false, "Force all outgoing connections through VPS relay")
+	alwaysRelay := flag.Bool("always-relay", false, "Force all outgoing connections through server relay")
 	allowTerminal := flag.Bool("allow-terminal", false, "Allow incoming remote terminal sessions")
 	allowTunnel := flag.Bool("allow-tunnel", false, "Allow incoming TCP port forwarding tunnels")
 	allowFullFS := flag.Bool("allow-full-fs", false, "Disable file manager directory jail")
@@ -45,7 +66,31 @@ func main() {
 		return
 	}
 
-	cfgStore, err := client.NewConfigStore(*ephemeral, *server, *relay, *key, *alwaysRelay)
+	var serverExplicit, regionExplicit bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "server":
+			serverExplicit = true
+		case "region":
+			regionExplicit = true
+		}
+	})
+
+	cfgStore, err := client.NewConfigStoreDual(*ephemeral, client.DefaultRoutingConfig{
+		RegionMode:     *region,
+		RegionExplicit: regionExplicit,
+		ServerExplicit: serverExplicit,
+		CNServer:       *cnServer,
+		CNRelay:        *cnRelay,
+		CNKey:          *cnKey,
+		GlobalServer:   *globalServer,
+		GlobalRelay:    *globalRelay,
+		GlobalKey:      *globalKey,
+		CustomServer:   *server,
+		CustomRelay:    *relay,
+		CustomKey:      *key,
+		AlwaysRelay:    *alwaysRelay,
+	})
 	if err != nil {
 		log.Fatalf("[pulsedesk] init config failed: %v", err)
 	}
@@ -68,7 +113,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("[pulsedesk] init host failed: %v", err)
 	}
-	ctrl := client.NewControllerManager(cfgStore, host.Rendezvous())
+	ctrl := client.NewControllerManagerWithHost(cfgStore, host)
 
 	exitCh := make(chan struct{}, 1)
 	triggerExit := func() {
@@ -94,8 +139,8 @@ func main() {
 	}
 
 	snap := host.StatusSnapshot()
-	fmt.Printf("PulseDesk %s 已启动 | 识别码: %s | 临时密码: %s | 直连端口: %d\n",
-		version, protocol.FormatID(host.Identity().ID), snap["tempPass"], host.DirectPort())
+	fmt.Printf("PulseDesk %s 已启动 | 识别码: %s | 临时密码: %s | 节点: %v | 直连端口: %d\n",
+		version, protocol.FormatID(host.Identity().ID), snap["tempPass"], snap["activeNodeShort"], host.DirectPort())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

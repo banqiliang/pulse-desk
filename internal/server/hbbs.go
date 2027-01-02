@@ -227,6 +227,9 @@ func (h *HBBSServer) pickRelay(fallbackHost string) string {
 	h.relayMu.Lock()
 	defer h.relayMu.Unlock()
 	if len(h.cfg.RelayServers) == 0 {
+		if protocol.IsWebSocketEndpoint(fallbackHost) {
+			return fallbackHost
+		}
 		ip := net.ParseIP(fallbackHost)
 		if ip == nil || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() {
 			return ":21117"
@@ -235,10 +238,39 @@ func (h *HBBSServer) pickRelay(fallbackHost string) string {
 	}
 	r := h.cfg.RelayServers[h.relayIdx%len(h.cfg.RelayServers)]
 	h.relayIdx++
-	if !strings.Contains(r, ":") {
+	if !protocol.IsWebSocketEndpoint(r) && !strings.Contains(r, ":") {
 		r = net.JoinHostPort(r, "21117")
 	}
 	return r
+}
+
+func (h *HBBSServer) StatsSnapshot() map[string]any {
+	online, total := h.store.Stats()
+	pubKey := ""
+	if h.cfg.KeyPair != nil {
+		pubKey = h.cfg.KeyPair.PubB64
+	}
+	return map[string]any{
+		"version":              h.cfg.Version,
+		"publicKey":            pubKey,
+		"keyRequired":          h.cfg.ServerKey != "",
+		"onlinePeers":          online,
+		"totalRegisteredPeers": total,
+		"alwaysRelay":          h.cfg.AlwaysRelay,
+		"uptimeSec":            int(time.Since(h.started).Seconds()),
+	}
+}
+
+func (h *HBBSServer) HandleNATStream(c net.Conn, observedIP string, observedPort int) {
+	defer c.Close()
+	if observedIP == "" {
+		ip, portStr, _ := net.SplitHostPort(c.RemoteAddr().String())
+		observedIP = ip
+		observedPort, _ = strconv.Atoi(portStr)
+	}
+	raw, _ := json.Marshal(protocol.NatReply{ObservedIP: observedIP, ObservedPort: observedPort})
+	_ = c.SetWriteDeadline(time.Now().Add(4 * time.Second))
+	_ = protocol.WriteFrame(c, protocol.MsgJSON, raw)
 }
 
 func (h *HBBSServer) acceptNAT() {
@@ -247,14 +279,7 @@ func (h *HBBSServer) acceptNAT() {
 		if err != nil {
 			return
 		}
-		go func(c net.Conn) {
-			defer c.Close()
-			ip, portStr, _ := net.SplitHostPort(c.RemoteAddr().String())
-			port, _ := strconv.Atoi(portStr)
-			raw, _ := json.Marshal(protocol.NatReply{ObservedIP: ip, ObservedPort: port})
-			_ = c.SetWriteDeadline(time.Now().Add(4 * time.Second))
-			_ = protocol.WriteFrame(c, protocol.MsgJSON, raw)
-		}(conn)
+		go h.HandleNATStream(conn, "", 0)
 	}
 }
 
@@ -307,10 +332,19 @@ func (h *HBBSServer) acceptTCP() {
 }
 
 func (h *HBBSServer) handleTCP(conn net.Conn) {
-	defer conn.Close()
 	remoteIP, remotePortStr, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	remotePort, _ := strconv.Atoi(remotePortStr)
 	localHost, _, _ := net.SplitHostPort(conn.LocalAddr().String())
+	h.HandleStream(conn, remoteIP, remotePort, localHost)
+}
+
+func (h *HBBSServer) HandleStream(conn net.Conn, remoteIP string, remotePort int, localHost string) {
+	defer conn.Close()
+	if remoteIP == "" {
+		ip, portStr, _ := net.SplitHostPort(conn.RemoteAddr().String())
+		remoteIP = ip
+		remotePort, _ = strconv.Atoi(portStr)
+	}
 	sink := &peerSink{conn: conn}
 	var subscribedID string
 

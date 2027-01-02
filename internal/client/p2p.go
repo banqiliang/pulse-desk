@@ -32,17 +32,44 @@ func parseServerHostPort(raw string, defaultPort int) (host string, addr string)
 	return s, net.JoinHostPort(s, strconv.Itoa(defaultPort))
 }
 
-func resolveRelayAddr(relayFromServer, configuredRelay, idServerHost string) string {
-	if strings.TrimSpace(configuredRelay) != "" {
-		_, addr := parseServerHostPort(configuredRelay, 21117)
+func resolveRelayAddr(relayFromServer, configuredRelay, idServer string) string {
+	cfgRel := strings.TrimSpace(configuredRelay)
+	srvRel := strings.TrimSpace(relayFromServer)
+	idSrv := strings.TrimSpace(idServer)
+
+	if cfgRel != "" {
+		if protocol.IsWebSocketEndpoint(cfgRel) {
+			if wsURL, err := protocol.ResolveWSEndpoint(cfgRel, "/ws/hbbr"); err == nil {
+				return wsURL
+			}
+		}
+		_, addr := parseServerHostPort(cfgRel, 21117)
 		if addr != "" {
 			return addr
 		}
 	}
-	if strings.TrimSpace(relayFromServer) != "" {
-		h, p, err := net.SplitHostPort(relayFromServer)
+	if srvRel != "" {
+		if protocol.IsWebSocketEndpoint(srvRel) {
+			if wsURL, err := protocol.ResolveWSEndpoint(srvRel, "/ws/hbbr"); err == nil {
+				return wsURL
+			}
+		}
+	}
+	if protocol.IsWebSocketEndpoint(idSrv) && srvRel == "" {
+		if wsURL, err := protocol.ResolveWSEndpoint(idSrv, "/ws/hbbr"); err == nil {
+			return wsURL
+		}
+	}
+
+	idServerHost := idSrv
+	if idServerHost != "" && net.ParseIP(idServerHost) == nil && strings.Contains(idServerHost, ":") {
+		idServerHost, _ = parseServerHostPort(idServerHost, 21116)
+	}
+
+	if srvRel != "" {
+		h, p, err := net.SplitHostPort(srvRel)
 		if err != nil {
-			h = relayFromServer
+			h = srvRel
 			p = "21117"
 		}
 		relayIP := net.ParseIP(h)
@@ -110,6 +137,24 @@ func parseServerEdPub(keyB64 string) ed25519.PublicKey {
 }
 
 func probeNATType(idServer string) string {
+	if protocol.IsWebSocketEndpoint(idServer) {
+		wsURL, err := protocol.ResolveWSEndpoint(idServer, "/ws/nat")
+		if err != nil {
+			return "unknown"
+		}
+		conn, err := protocol.DialWebSocketStream(wsURL, 3*time.Second)
+		if err != nil {
+			return "unknown"
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, _ = protocol.ReadFrame(conn, protocol.MaxSignalingFrame)
+		_ = conn.Close()
+		if strings.HasPrefix(strings.ToLower(wsURL), "wss://") {
+			return "wss"
+		}
+		return "ws"
+	}
+
 	host, hbbsAddr := parseServerHostPort(idServer, 21116)
 	if host == "" {
 		return "unknown"
@@ -160,8 +205,35 @@ func probeNATType(idServer string) string {
 	return "cone"
 }
 
+func dialRendezvousStream(server string, timeout time.Duration) (net.Conn, error) {
+	if protocol.IsWebSocketEndpoint(server) {
+		wsURL, err := protocol.ResolveWSEndpoint(server, "/ws/hbbs")
+		if err != nil {
+			return nil, err
+		}
+		return protocol.DialWebSocketStream(wsURL, timeout)
+	}
+	_, hbbsAddr := parseServerHostPort(server, 21116)
+	if hbbsAddr == "" {
+		return nil, errors.New("服务器地址为空")
+	}
+	return net.DialTimeout("tcp", hbbsAddr, timeout)
+}
+
 func dialRelayAndJoin(relayAddr, serverKey, sessionUUID string) (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", relayAddr, 6*time.Second)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if protocol.IsWebSocketEndpoint(relayAddr) {
+		wsURL, werr := protocol.ResolveWSEndpoint(relayAddr, "/ws/hbbr")
+		if werr != nil {
+			return nil, fmt.Errorf("解析 WebSocket 中继地址失败: %w", werr)
+		}
+		conn, err = protocol.DialWebSocketStream(wsURL, 8*time.Second)
+	} else {
+		conn, err = net.DialTimeout("tcp", relayAddr, 6*time.Second)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("连接中继服务器 %s 失败: %w", relayAddr, err)
 	}
@@ -239,15 +311,18 @@ func (rc *RendezvousClient) Start(server, relay, key string) {
 	rc.lastError = ""
 	rc.stopCh = make(chan struct{})
 	rc.stopped = false
+	srv := rc.server
 	stopCh := rc.stopCh
 	rc.mu.Unlock()
 
-	if rc.server == "" {
-		rc.setStatus(false, "unknown", nil, "未配置 VPS ID 服务器地址")
+	if srv == "" {
+		rc.setStatus(false, "unknown", nil, "未配置信令服务器地址")
 		return
 	}
 	go rc.loop(stopCh)
-	go rc.udpLoop(stopCh)
+	if !protocol.IsWebSocketEndpoint(srv) {
+		go rc.udpLoop(stopCh)
+	}
 }
 
 func (rc *RendezvousClient) Stop() {
@@ -292,7 +367,7 @@ func (rc *RendezvousClient) send(msg protocol.RendezvousMsg) error {
 	conn := rc.conn
 	rc.mu.Unlock()
 	if conn == nil {
-		return errors.New("未连接到 VPS ID 服务器")
+		return errors.New("未连接到信令服务器")
 	}
 	raw, err := json.Marshal(msg)
 	if err != nil {
@@ -309,6 +384,9 @@ func (rc *RendezvousClient) udpLoop(stopCh <-chan struct{}) {
 	srv := rc.server
 	key := rc.key
 	rc.mu.Unlock()
+	if protocol.IsWebSocketEndpoint(srv) {
+		return
+	}
 	_, addr := parseServerHostPort(srv, 21116)
 	if addr == "" {
 		return
@@ -356,10 +434,9 @@ func (rc *RendezvousClient) loop(stopCh <-chan struct{}) {
 		rc.mu.Unlock()
 
 		nat := probeNATType(srv)
-		_, hbbsAddr := parseServerHostPort(srv, 21116)
-		conn, err := net.DialTimeout("tcp", hbbsAddr, 6*time.Second)
+		conn, err := dialRendezvousStream(srv, 8*time.Second)
 		if err != nil {
-			rc.setStatus(false, nat, nil, "连接 VPS 失败: "+err.Error())
+			rc.setStatus(false, nat, nil, "连接信令服务器失败: "+err.Error())
 			select {
 			case <-stopCh:
 				return
@@ -414,6 +491,7 @@ func (rc *RendezvousClient) loop(stopCh <-chan struct{}) {
 			}
 		}()
 
+		var subscribedAt time.Time
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
 			mt, raw, err := protocol.ReadFrame(conn, protocol.MaxSignalingFrame)
@@ -430,6 +508,7 @@ func (rc *RendezvousClient) loop(stopCh <-chan struct{}) {
 				var res protocol.PeerSubscribeRes
 				if json.Unmarshal(b, &res) == nil {
 					if res.OK {
+						subscribedAt = time.Now()
 						rc.setStatus(true, nat, res.SignedCert, "")
 					} else {
 						rc.setStatus(false, nat, nil, res.Error)
@@ -480,14 +559,21 @@ func (rc *RendezvousClient) loop(stopCh <-chan struct{}) {
 		}
 		rc.connected = false
 		rc.mu.Unlock()
-		if rc.onStatus != nil {
-			rc.onStatus(false, nat, nil, "与 VPS 连接断开，正在重连...")
+
+		// Rapid silent rotation for long-lived Cloud Run WebSocket rollovers
+		wasLongLived := !subscribedAt.IsZero() && time.Since(subscribedAt) >= 45*time.Second
+		if !wasLongLived && rc.onStatus != nil {
+			rc.onStatus(false, nat, nil, "与信令服务器连接断开，正在重连...")
 		}
 
+		backoff := 3 * time.Second
+		if wasLongLived {
+			backoff = 250 * time.Millisecond
+		}
 		select {
 		case <-stopCh:
 			return
-		case <-time.After(3 * time.Second):
+		case <-time.After(backoff):
 		}
 	}
 }
@@ -563,6 +649,50 @@ func (rc *RendezvousClient) RequestConnect(targetID string, forceRelay bool) (pr
 		}
 		return res, nil
 	case <-time.After(8 * time.Second):
-		return protocol.ConnectRes{}, errors.New("信令请求超时，请检查 VPS 状态")
+		return protocol.ConnectRes{}, errors.New("信令请求超时，请检查服务器状态")
 	}
+}
+
+// RequestConnectOneShot performs an on-demand signaling request against a secondary server endpoint
+// when no persistent standby socket is open.
+func RequestConnectOneShot(ep ServerEndpoint, targetID string, forceRelay bool) (protocol.ConnectRes, error) {
+	conn, err := dialRendezvousStream(ep.IDServer, 4*time.Second)
+	if err != nil {
+		return protocol.ConnectRes{}, err
+	}
+	defer conn.Close()
+
+	reqRaw, _ := json.Marshal(protocol.RendezvousMsg{
+		Type: "connect.request",
+		Payload: map[string]any{
+			"targetId":         protocol.NormalizeID(targetID),
+			"serverKey":        strings.TrimSpace(ep.ServerKey),
+			"requesterNatType": "unknown",
+			"forceRelay":       forceRelay,
+		},
+	})
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := protocol.WriteFrame(conn, protocol.MsgJSON, reqRaw); err != nil {
+		return protocol.ConnectRes{}, err
+	}
+	mt, raw, err := protocol.ReadFrame(conn, protocol.MaxSignalingFrame)
+	if err != nil || mt != protocol.MsgJSON {
+		return protocol.ConnectRes{}, errors.New("读取备用节点信令响应失败")
+	}
+	var env protocol.RendezvousMsg
+	if json.Unmarshal(raw, &env) != nil || env.Type != "connect.res" {
+		return protocol.ConnectRes{}, errors.New("备用节点返回无效信令响应")
+	}
+	b, _ := json.Marshal(env.Payload)
+	var res protocol.ConnectRes
+	if json.Unmarshal(b, &res) != nil {
+		return protocol.ConnectRes{}, errors.New("解析备用节点信令响应失败")
+	}
+	if !res.OK {
+		if res.Error == "" {
+			res.Error = "目标设备未在线"
+		}
+		return res, errors.New(res.Error)
+	}
+	return res, nil
 }

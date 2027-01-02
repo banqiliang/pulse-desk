@@ -7,22 +7,32 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without v prefix (e.g. 1.0.1)'
+        description: 'Release version without v prefix (e.g. 1.1.0)'
         required: true
-        default: '1.0.0'
+        default: '1.1.0'
         type: string
-      baked_server:
-        description: 'Optional VPS hbbs host:port baked into clients'
+      baked_cn_server:
+        description: 'Optional Mainland China VPS hbbs host:port baked into clients'
         required: false
         default: ''
         type: string
-      baked_relay:
-        description: 'Optional VPS hbbr host:port baked into clients'
+      baked_cn_relay:
+        description: 'Optional Mainland China VPS hbbr host:port baked into clients'
         required: false
         default: ''
         type: string
-      baked_key:
-        description: 'Optional VPS Ed25519 public key baked into clients'
+      baked_cn_key:
+        description: 'Optional Mainland China VPS Ed25519 public key baked into clients'
+        required: false
+        default: ''
+        type: string
+      baked_global_server:
+        description: 'Optional Overseas Google Cloud HTTPS/WSS server URL baked into clients'
+        required: false
+        default: ''
+        type: string
+      baked_global_key:
+        description: 'Optional Overseas server Ed25519 public key baked into clients'
         required: false
         default: ''
         type: string
@@ -74,9 +84,11 @@ jobs:
       - name: Build all 7 release artifacts
         env:
           PULSEDESK_VERSION: ${{ env.VERSION }}
-          PULSEDESK_SERVER: ${{ inputs.baked_server }}
-          PULSEDESK_RELAY: ${{ inputs.baked_relay }}
-          PULSEDESK_KEY: ${{ inputs.baked_key }}
+          PULSEDESK_CN_SERVER: ${{ inputs.baked_cn_server }}
+          PULSEDESK_CN_RELAY: ${{ inputs.baked_cn_relay }}
+          PULSEDESK_CN_KEY: ${{ inputs.baked_cn_key }}
+          PULSEDESK_GLOBAL_SERVER: ${{ inputs.baked_global_server }}
+          PULSEDESK_GLOBAL_KEY: ${{ inputs.baked_global_key }}
         run: |
           node scripts/build-all.mjs
           cd dist && sha256sum -c SHA256SUMS.txt

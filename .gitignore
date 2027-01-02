@@ -1,5 +1,7 @@
 /dist/
 /data/
+/server
+/.firebaserc
 /tests/e2e/node_modules/
 /tests/e2e/*.png
 *.tmp

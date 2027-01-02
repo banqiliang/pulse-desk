@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -63,74 +65,22 @@ func main() {
 
 	case "doctor":
 		if len(os.Args) < 3 {
-			fmt.Fprintf(os.Stderr, "usage: pulsedesk-utils doctor <host>\n")
+			fmt.Fprintf(os.Stderr, "usage: pulsedesk-utils doctor <host-or-https-url> [-k pubKeyB64]\n")
 			os.Exit(2)
 		}
-		host := strings.TrimSpace(os.Args[2])
-		failed := false
-		checkTCP := func(name, port string, readNat bool) {
-			addr := net.JoinHostPort(host, port)
-			conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
-			if err != nil {
-				fmt.Printf("[FAIL] %s (%s): %v\n", name, addr, err)
-				failed = true
-				return
-			}
-			defer conn.Close()
-			if readNat {
-				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-				mt, raw, err := protocol.ReadFrame(conn, protocol.MaxSignalingFrame)
-				if err != nil || mt != protocol.MsgJSON {
-					fmt.Printf("[FAIL] %s (%s): NAT reply error: %v\n", name, addr, err)
-					failed = true
-					return
-				}
-				var nat protocol.NatReply
-				if json.Unmarshal(raw, &nat) != nil || nat.ObservedIP == "" {
-					fmt.Printf("[FAIL] %s (%s): invalid NAT JSON\n", name, addr)
-					failed = true
-					return
-				}
-				fmt.Printf("[ OK ] %s (%s) observed=%s:%d\n", name, addr, nat.ObservedIP, nat.ObservedPort)
-				return
-			}
-			fmt.Printf("[ OK ] %s (%s)\n", name, addr)
-		}
-		checkTCP("hbbs NAT test", "21115", true)
-		checkTCP("hbbs TCP rendezvous", "21116", false)
-		checkTCP("hbbr TCP relay", "21117", false)
+		target := strings.TrimSpace(os.Args[2])
+		fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+		srvKey := fs.String("k", "", "Optional server key for WebSocket signaling/relay probe")
+		_ = fs.Parse(os.Args[3:])
 
-		udpAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, "21116"))
-		if err != nil {
-			fmt.Printf("[FAIL] hbbs UDP (21116): %v\n", err)
-			failed = true
-		} else {
-			uc, err := net.DialUDP("udp", nil, udpAddr)
-			if err != nil {
-				fmt.Printf("[FAIL] hbbs UDP (%s): %v\n", udpAddr, err)
-				failed = true
-			} else {
-				defer uc.Close()
-				raw, _ := json.Marshal(protocol.RegisterPeerUDP{Type: "nat"})
-				_, _ = uc.Write(raw)
-				_ = uc.SetReadDeadline(time.Now().Add(3 * time.Second))
-				buf := make([]byte, 1024)
-				n, err := uc.Read(buf)
-				if err != nil {
-					fmt.Printf("[FAIL] hbbs UDP (%s): %v\n", udpAddr, err)
-					failed = true
-				} else {
-					var nat protocol.NatReply
-					if json.Unmarshal(buf[:n], &nat) != nil || nat.ObservedIP == "" {
-						fmt.Printf("[FAIL] hbbs UDP (%s): invalid NAT reply\n", udpAddr)
-						failed = true
-					} else {
-						fmt.Printf("[ OK ] hbbs UDP (%s) observed=%s:%d\n", udpAddr, nat.ObservedIP, nat.ObservedPort)
-					}
-				}
+		if protocol.IsWebSocketEndpoint(target) {
+			if !doctorWebSocket(target, *srvKey) {
+				os.Exit(1)
 			}
+			fmt.Println("PulseDesk server doctor: ALL CHECKS PASSED")
+			return
 		}
-		if failed {
+		if !doctorTCPUDP(target) {
 			os.Exit(1)
 		}
 		fmt.Println("PulseDesk server doctor: ALL CHECKS PASSED")
@@ -141,9 +91,201 @@ func main() {
 	}
 }
 
+func doctorWebSocket(target, serverKey string) bool {
+	failed := false
+	httpClient := &http.Client{Timeout: 8 * time.Second}
+
+	// 1. /status
+	statusURL, err := protocol.ResolveHTTPEndpoint(target, "/status")
+	if err != nil {
+		fmt.Printf("[FAIL] cloud /status URL: %v\n", err)
+		return false
+	}
+	if resp, err := httpClient.Get(statusURL); err != nil {
+		fmt.Printf("[FAIL] cloud /status (%s): %v\n", statusURL, err)
+		failed = true
+	} else {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		_ = resp.Body.Close()
+		var st map[string]any
+		if resp.StatusCode != 200 || json.Unmarshal(body, &st) != nil {
+			fmt.Printf("[FAIL] cloud /status (%s): HTTP %d\n", statusURL, resp.StatusCode)
+			failed = true
+		} else {
+			fmt.Printf("[ OK ] cloud /status (%s) version=%v region=%v online=%v\n", statusURL, st["version"], st["region"], st["onlinePeers"])
+		}
+	}
+
+	// 2. /geo
+	geoURL, _ := protocol.ResolveHTTPEndpoint(target, "/geo")
+	if resp, err := httpClient.Get(geoURL); err != nil {
+		fmt.Printf("[FAIL] cloud /geo (%s): %v\n", geoURL, err)
+		failed = true
+	} else {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		_ = resp.Body.Close()
+		var geo protocol.GeoReply
+		if resp.StatusCode != 200 || json.Unmarshal(body, &geo) != nil || !geo.OK {
+			fmt.Printf("[FAIL] cloud /geo (%s): HTTP %d\n", geoURL, resp.StatusCode)
+			failed = true
+		} else {
+			fmt.Printf("[ OK ] cloud /geo (%s) observed=%s country=%s isCN=%v rec=%s\n", geoURL, geo.ObservedIP, geo.Country, geo.IsMainlandChina, geo.RecommendedNode)
+		}
+	}
+
+	// 3. /ws/nat
+	natWS, _ := protocol.ResolveWSEndpoint(target, "/ws/nat")
+	if c, err := protocol.DialWebSocketStream(natWS, 8*time.Second); err != nil {
+		fmt.Printf("[FAIL] cloud WS NAT (%s): %v\n", natWS, err)
+		failed = true
+	} else {
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		mt, raw, err := protocol.ReadFrame(c, protocol.MaxSignalingFrame)
+		_ = c.Close()
+		var nat protocol.NatReply
+		if err != nil || mt != protocol.MsgJSON || json.Unmarshal(raw, &nat) != nil || nat.ObservedIP == "" {
+			fmt.Printf("[FAIL] cloud WS NAT (%s): bad reply %v\n", natWS, err)
+			failed = true
+		} else {
+			fmt.Printf("[ OK ] cloud WS NAT (%s) observed=%s:%d\n", natWS, nat.ObservedIP, nat.ObservedPort)
+		}
+	}
+
+	// 4. /ws/hbbs
+	hbbsWS, _ := protocol.ResolveWSEndpoint(target, "/ws/hbbs")
+	if c, err := protocol.DialWebSocketStream(hbbsWS, 8*time.Second); err != nil {
+		fmt.Printf("[FAIL] cloud WS hbbs (%s): %v\n", hbbsWS, err)
+		failed = true
+	} else {
+		req, _ := json.Marshal(protocol.RendezvousMsg{
+			Type:    "online.query",
+			Payload: map[string]any{"ids": []string{"123456789"}, "serverKey": serverKey},
+		})
+		_ = c.SetDeadline(time.Now().Add(6 * time.Second))
+		if err := protocol.WriteFrame(c, protocol.MsgJSON, req); err != nil {
+			fmt.Printf("[FAIL] cloud WS hbbs write (%s): %v\n", hbbsWS, err)
+			failed = true
+		} else if mt, raw, err := protocol.ReadFrame(c, protocol.MaxSignalingFrame); err != nil || mt != protocol.MsgJSON {
+			fmt.Printf("[FAIL] cloud WS hbbs read (%s): %v\n", hbbsWS, err)
+			failed = true
+		} else {
+			var env protocol.RendezvousMsg
+			if json.Unmarshal(raw, &env) != nil || env.Type != "online.query.res" {
+				fmt.Printf("[FAIL] cloud WS hbbs unexpected msg (%s)\n", hbbsWS)
+				failed = true
+			} else {
+				fmt.Printf("[ OK ] cloud WS hbbs (%s)\n", hbbsWS)
+			}
+		}
+		_ = c.Close()
+	}
+
+	// 5. /ws/hbbr two-leg blind relay pairing test
+	hbbrWS, _ := protocol.ResolveWSEndpoint(target, "/ws/hbbr")
+	c1, err1 := protocol.DialWebSocketStream(hbbrWS, 8*time.Second)
+	c2, err2 := protocol.DialWebSocketStream(hbbrWS, 8*time.Second)
+	if err1 != nil || err2 != nil {
+		if c1 != nil {
+			_ = c1.Close()
+		}
+		if c2 != nil {
+			_ = c2.Close()
+		}
+		fmt.Printf("[FAIL] cloud WS hbbr (%s): leg1=%v leg2=%v\n", hbbrWS, err1, err2)
+		failed = true
+	} else {
+		uuid := protocol.RandomHex(16)
+		jr, _ := json.Marshal(protocol.RelayJoinReq{ServerKey: serverKey, SessionUUID: uuid})
+		_ = c1.SetDeadline(time.Now().Add(6 * time.Second))
+		_ = c2.SetDeadline(time.Now().Add(6 * time.Second))
+		_ = protocol.WriteFrame(c1, protocol.MsgJSON, jr)
+		_ = protocol.WriteFrame(c2, protocol.MsgJSON, jr)
+		var a1, a2 [1]byte
+		_, rerr1 := io.ReadFull(c1, a1[:])
+		_, rerr2 := io.ReadFull(c2, a2[:])
+		_ = c1.Close()
+		_ = c2.Close()
+		if rerr1 != nil || rerr2 != nil || a1[0] != 0x01 || a2[0] != 0x01 {
+			fmt.Printf("[FAIL] cloud WS hbbr pairing (%s): err1=%v err2=%v\n", hbbrWS, rerr1, rerr2)
+			failed = true
+		} else {
+			fmt.Printf("[ OK ] cloud WS hbbr blind relay pairing (%s)\n", hbbrWS)
+		}
+	}
+
+	return !failed
+}
+
+func doctorTCPUDP(host string) bool {
+	failed := false
+	checkTCP := func(name, port string, readNat bool) {
+		addr := net.JoinHostPort(host, port)
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			fmt.Printf("[FAIL] %s (%s): %v\n", name, addr, err)
+			failed = true
+			return
+		}
+		defer conn.Close()
+		if readNat {
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			mt, raw, err := protocol.ReadFrame(conn, protocol.MaxSignalingFrame)
+			if err != nil || mt != protocol.MsgJSON {
+				fmt.Printf("[FAIL] %s (%s): NAT reply error: %v\n", name, addr, err)
+				failed = true
+				return
+			}
+			var nat protocol.NatReply
+			if json.Unmarshal(raw, &nat) != nil || nat.ObservedIP == "" {
+				fmt.Printf("[FAIL] %s (%s): invalid NAT JSON\n", name, addr)
+				failed = true
+				return
+			}
+			fmt.Printf("[ OK ] %s (%s) observed=%s:%d\n", name, addr, nat.ObservedIP, nat.ObservedPort)
+			return
+		}
+		fmt.Printf("[ OK ] %s (%s)\n", name, addr)
+	}
+	checkTCP("hbbs NAT test", "21115", true)
+	checkTCP("hbbs TCP rendezvous", "21116", false)
+	checkTCP("hbbr TCP relay", "21117", false)
+
+	udpAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, "21116"))
+	if err != nil {
+		fmt.Printf("[FAIL] hbbs UDP (21116): %v\n", err)
+		failed = true
+	} else {
+		uc, err := net.DialUDP("udp", nil, udpAddr)
+		if err != nil {
+			fmt.Printf("[FAIL] hbbs UDP (%s): %v\n", udpAddr, err)
+			failed = true
+		} else {
+			defer uc.Close()
+			raw, _ := json.Marshal(protocol.RegisterPeerUDP{Type: "nat"})
+			_, _ = uc.Write(raw)
+			_ = uc.SetReadDeadline(time.Now().Add(3 * time.Second))
+			buf := make([]byte, 1024)
+			n, err := uc.Read(buf)
+			if err != nil {
+				fmt.Printf("[FAIL] hbbs UDP (%s): %v\n", udpAddr, err)
+				failed = true
+			} else {
+				var nat protocol.NatReply
+				if json.Unmarshal(buf[:n], &nat) != nil || nat.ObservedIP == "" {
+					fmt.Printf("[FAIL] hbbs UDP (%s): invalid NAT reply\n", udpAddr)
+					failed = true
+				} else {
+					fmt.Printf("[ OK ] hbbs UDP (%s) observed=%s:%d\n", udpAddr, nat.ObservedIP, nat.ObservedPort)
+				}
+			}
+		}
+	}
+	return !failed
+}
+
 func usage() {
 	fmt.Println("Usage: pulsedesk-utils <command>")
-	fmt.Println("  genkey [-data DIR]                   Generate or load Ed25519 key pair")
-	fmt.Println("  validate-key <pubKey> <privKey>      Validate matching Ed25519 keys")
-	fmt.Println("  doctor <host>                        Probe TCP 21115/21116/21117 and UDP 21116")
+	fmt.Println("  genkey [-data DIR]                         Generate or load Ed25519 key pair")
+	fmt.Println("  validate-key <pubKey> <privKey>            Validate matching Ed25519 keys")
+	fmt.Println("  doctor <host|https://url> [-k pubKey]      Probe VPS TCP/UDP or Google Cloud HTTPS/WSS node")
 }

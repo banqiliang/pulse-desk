@@ -26,9 +26,17 @@ type HBBRConfig struct {
 }
 
 type waitingLeg struct {
-	conn  net.Conn
-	gen   uint64
-	timer *time.Timer
+	conn     net.Conn
+	gen      uint64
+	timer    *time.Timer
+	done     chan struct{}
+	doneOnce sync.Once
+}
+
+func (w *waitingLeg) finish() {
+	w.doneOnce.Do(func() {
+		close(w.done)
+	})
 }
 
 type tokenBucket struct {
@@ -137,6 +145,7 @@ func (r *HBBRServer) Stop() {
 		for k, leg := range r.waiting {
 			leg.timer.Stop()
 			_ = leg.conn.Close()
+			leg.finish()
 			delete(r.waiting, k)
 		}
 		r.mu.Unlock()
@@ -166,6 +175,14 @@ func (r *HBBRServer) acceptLoop() {
 
 func (r *HBBRServer) handleConn(conn net.Conn) {
 	ip, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	r.HandleStream(conn, ip)
+}
+
+// HandleStream pairs two relay legs by SessionUUID and blocks until the relay session completes.
+func (r *HBBRServer) HandleStream(conn net.Conn, ip string) {
+	if ip == "" {
+		ip, _, _ = net.SplitHostPort(conn.RemoteAddr().String())
+	}
 	if r.cfg.Blocklist[ip] {
 		_ = conn.Close()
 		return
@@ -190,22 +207,31 @@ func (r *HBBRServer) handleConn(conn net.Conn) {
 		delete(r.waiting, join.SessionUUID)
 		peer.timer.Stop()
 		r.mu.Unlock()
+		defer peer.finish()
 		r.bridge(peer.conn, conn)
 		return
 	}
 
 	gen := r.genSeq.Add(1)
-	timer := time.AfterFunc(30*time.Second, func() {
+	leg := &waitingLeg{
+		conn: conn,
+		gen:  gen,
+		done: make(chan struct{}),
+	}
+	leg.timer = time.AfterFunc(30*time.Second, func() {
 		r.mu.Lock()
 		cur := r.waiting[join.SessionUUID]
 		if cur != nil && cur.gen == gen {
 			delete(r.waiting, join.SessionUUID)
 			_ = cur.conn.Close()
+			cur.finish()
 		}
 		r.mu.Unlock()
 	})
-	r.waiting[join.SessionUUID] = &waitingLeg{conn: conn, gen: gen, timer: timer}
+	r.waiting[join.SessionUUID] = leg
 	r.mu.Unlock()
+
+	<-leg.done
 }
 
 func (r *HBBRServer) bridge(a, b net.Conn) {

@@ -42,12 +42,13 @@ func VerifyPeerCert(serverPub ed25519.PublicKey, peerID string, peerPub ed25519.
 }
 
 type helloHost struct {
-	HostID    string `json:"hostId"`
-	HostEdPub []byte `json:"hostEdPub"`
-	ServerSig []byte `json:"serverSig"`
-	EphPub    []byte `json:"ephPub"`
-	Nonce     []byte `json:"nonce"`
-	PassSalt  []byte `json:"passSalt"`
+	HostID        string   `json:"hostId"`
+	HostEdPub     []byte   `json:"hostEdPub"`
+	ServerSig     []byte   `json:"serverSig"`
+	AltServerSigs [][]byte `json:"altServerSigs,omitempty"`
+	EphPub        []byte   `json:"ephPub"`
+	Nonce         []byte   `json:"nonce"`
+	PassSalt      []byte   `json:"passSalt"`
 }
 
 type helloCtrl struct {
@@ -191,6 +192,10 @@ func (c *EncryptedConn) ReadFrame(maxSize uint32) (byte, []byte, error) {
 }
 
 func HandshakeAsHost(raw net.Conn, hostID string, hostPriv ed25519.PrivateKey, serverSig []byte, passSalt []byte) (*EncryptedConn, [32]byte, error) {
+	return HandshakeAsHostWithAltCerts(raw, hostID, hostPriv, serverSig, nil, passSalt)
+}
+
+func HandshakeAsHostWithAltCerts(raw net.Conn, hostID string, hostPriv ed25519.PrivateKey, serverSig []byte, altSigs [][]byte, passSalt []byte) (*EncryptedConn, [32]byte, error) {
 	var zero [32]byte
 	_ = raw.SetDeadline(time.Now().Add(hsTimeout))
 	defer func() { _ = raw.SetDeadline(time.Time{}) }()
@@ -204,12 +209,13 @@ func HandshakeAsHost(raw net.Conn, hostID string, hostPriv ed25519.PrivateKey, s
 	hostEdPub := hostPriv.Public().(ed25519.PublicKey)
 
 	hh, err := json.Marshal(helloHost{
-		HostID:    hostID,
-		HostEdPub: hostEdPub,
-		ServerSig: serverSig,
-		EphPub:    ephPriv.PublicKey().Bytes(),
-		Nonce:     hostNonce,
-		PassSalt:  passSalt,
+		HostID:        hostID,
+		HostEdPub:     hostEdPub,
+		ServerSig:     serverSig,
+		AltServerSigs: altSigs,
+		EphPub:        ephPriv.PublicKey().Bytes(),
+		Nonce:         hostNonce,
+		PassSalt:      passSalt,
 	})
 	if err != nil {
 		return nil, zero, err
@@ -278,8 +284,18 @@ func HandshakeAsController(raw net.Conn, targetID string, serverPub ed25519.Publ
 		return nil, zero, nil, errors.New("被控端握手参数无效")
 	}
 	if len(serverPub) == ed25519.PublicKeySize {
-		if !VerifyPeerCert(serverPub, targetID, ed25519.PublicKey(hh.HostEdPub), hh.ServerSig) {
-			return nil, zero, nil, errors.New("VPS 签名校验失败：可能存在中间人攻击或服务器公钥不匹配")
+		hostPub := ed25519.PublicKey(hh.HostEdPub)
+		validCert := VerifyPeerCert(serverPub, targetID, hostPub, hh.ServerSig)
+		if !validCert {
+			for _, alt := range hh.AltServerSigs {
+				if VerifyPeerCert(serverPub, targetID, hostPub, alt) {
+					validCert = true
+					break
+				}
+			}
+		}
+		if !validCert {
+			return nil, zero, nil, errors.New("服务器签名校验失败：可能存在中间人攻击或服务器公钥不匹配")
 		}
 	}
 

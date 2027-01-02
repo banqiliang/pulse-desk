@@ -50,9 +50,11 @@
     return `${(num / (1024 * 1024)).toFixed(2)} MB`;
   }
 
-  function transportLabel(t) {
+  function transportLabel(t, viaNode = "") {
     if (t === "lan") return "局域网直连 · E2EE";
     if (t === "p2p") return "P2P 直连 · E2EE";
+    if (viaNode === "global" || t === "relay:global") return "海外加密中继 (Google) · E2EE";
+    if (viaNode === "cn" || t === "relay:cn") return "大陆加密中继 (VPS) · E2EE";
     return "VPS 加密中继 · E2EE";
   }
 
@@ -108,9 +110,21 @@
     });
   });
 
+  function syncRegionModeGroups() {
+    const mode = document.querySelector('input[name="cfg-region-mode"]:checked')?.value || "auto";
+    const isCustom = mode === "custom";
+    $("group-dual-nodes").classList.toggle("hidden", isCustom);
+    $("group-custom-node").classList.toggle("hidden", !isCustom);
+  }
+
+  document.querySelectorAll('input[name="cfg-region-mode"]').forEach((radio) => {
+    radio.addEventListener("change", syncRegionModeGroups);
+  });
+
   $("btn-goto-server").addEventListener("click", () => {
     activateTab("tab-server");
-    $("cfg-id-server").focus();
+    const checked = document.querySelector('input[name="cfg-region-mode"]:checked');
+    if (checked) checked.focus();
   });
 
   // ==================== STATUS & COCKPIT ====================
@@ -124,12 +138,39 @@
 
   function renderStatus(st) {
     const vps = $("vps-badge");
+    const shortLabel = st.activeNodeShort || (st.activeNode === "global" ? "海外节点 (Google)" : st.activeNode === "cn" ? "大陆节点 (VPS)" : "VPS");
     if (st.serverConnected) {
-      vps.textContent = `已连接 VPS · NAT: ${st.natType || "cone"}`;
+      if (st.activeNode === "global") {
+        vps.textContent = `已连接 · ${shortLabel}${st.standbyConnected ? " · 跨区互通" : ""}`;
+      } else if (st.activeNode === "cn") {
+        vps.textContent = `已连接 · ${shortLabel} · NAT: ${st.natType || "cone"}`;
+      } else {
+        vps.textContent = `已连接 VPS · NAT: ${st.natType || "cone"}`;
+      }
       vps.className = "badge badge-ok";
     } else {
-      vps.textContent = st.serverError ? `VPS 未连接 (${st.serverError.slice(0, 24)})` : "未连接 VPS";
+      vps.textContent = st.serverError ? `未连接 (${st.serverError.slice(0, 26)})` : `未连接 · ${shortLabel}`;
       vps.className = "badge badge-warn";
+    }
+
+    const activeLine = $("routing-active-line");
+    const reasonLine = $("routing-reason-line");
+    const stbyBadge = $("routing-standby-badge");
+    if (activeLine) {
+      const modeNames = { auto: "智能分流", cn: "固定大陆", global: "固定海外", custom: "自定义" };
+      const mName = modeNames[st.regionMode] || "智能分流";
+      activeLine.textContent = `当前节点: ${st.activeNodeLabel || shortLabel} (${mName}${st.idServer ? ` · ${st.idServer}` : ""})`;
+    }
+    if (reasonLine) {
+      reasonLine.textContent = st.regionReason || "根据网络所属区域自动选择最优服务端";
+    }
+    if (stbyBadge) {
+      if (st.standbyConnected) {
+        stbyBadge.textContent = "大陆跨区互通已连接";
+        stbyBadge.className = "badge badge-ok";
+      } else {
+        stbyBadge.className = "badge hidden";
+      }
     }
 
     $("my-id-btn").textContent = st.deviceIdDisplay || formatID(st.deviceId);
@@ -167,10 +208,19 @@
     }
 
     if (!state.serverFormInitialized) {
-      $("cfg-id-server").value = st.idServer || "";
-      $("cfg-relay-server").value = st.relayServer || "";
-      $("cfg-server-key").value = st.serverKey || "";
+      const modeVal = st.regionMode || "auto";
+      const radio = document.querySelector(`input[name="cfg-region-mode"][value="${modeVal}"]`);
+      if (radio) radio.checked = true;
+      $("cfg-cn-server").value = st.cnServer || "";
+      $("cfg-cn-relay").value = st.cnRelay || "";
+      $("cfg-cn-key").value = st.cnKey || "";
+      $("cfg-global-server").value = st.globalServer || "";
+      $("cfg-global-key").value = st.globalKey || "";
+      $("cfg-id-server").value = st.customIdServer || st.idServer || "";
+      $("cfg-relay-server").value = st.customRelayServer || st.relayServer || "";
+      $("cfg-server-key").value = st.customServerKey || st.serverKey || "";
       $("cfg-always-relay").checked = Boolean(st.alwaysRelay);
+      syncRegionModeGroups();
       state.serverFormInitialized = true;
     }
 
@@ -339,7 +389,14 @@
 
   $("server-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const regionMode = document.querySelector('input[name="cfg-region-mode"]:checked')?.value || "auto";
     const body = {
+      regionMode,
+      cnServer: $("cfg-cn-server").value.trim(),
+      cnRelay: $("cfg-cn-relay").value.trim(),
+      cnKey: $("cfg-cn-key").value.trim(),
+      globalServer: $("cfg-global-server").value.trim(),
+      globalKey: $("cfg-global-key").value.trim(),
       idServer: $("cfg-id-server").value.trim(),
       relayServer: $("cfg-relay-server").value.trim(),
       serverKey: $("cfg-server-key").value.trim(),
@@ -347,10 +404,14 @@
     };
     const fp = $("cfg-fixed-pass").value;
     if (fp !== "") body.fixedPass = fp;
-    await api("/local/server", body);
+    const res = await api("/local/server", body);
     $("cfg-fixed-pass").value = "";
-    toast("已保存 VPS 配置并重连");
-    setTimeout(refreshStatus, 500);
+    if (res && res.status) {
+      state.status = res.status;
+      renderStatus(res.status);
+    }
+    toast("已保存分流配置并重新连接");
+    setTimeout(refreshStatus, 600);
   });
 
   $("btn-exit").addEventListener("click", async () => {
@@ -400,6 +461,7 @@
       targetId: res.targetId,
       mode: res.mode,
       transport: res.transport,
+      viaNode: res.viaNode || "",
       hostInfo: res.hostInfo || {},
       ws,
     };
@@ -411,7 +473,7 @@
     $("cockpit-view").classList.add("hidden");
     $("session-view").classList.remove("hidden");
     $("sess-peer-label").textContent = `${formatID(res.targetId)} · ${res.hostInfo?.hostname || "远程设备"}`;
-    $("transport-badge").textContent = transportLabel(res.transport);
+    $("transport-badge").textContent = transportLabel(res.transport, res.viaNode);
     $("opt-lock-input").checked = Boolean(res.hostInfo?.viewOnly);
 
     ws.addEventListener("message", (ev) => {

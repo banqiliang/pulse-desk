@@ -269,19 +269,13 @@ func (g *LocalGUI) handleServerConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false})
 		return
 	}
-	var req struct {
-		IDServer    string  `json:"idServer"`
-		RelayServer string  `json:"relayServer"`
-		ServerKey   string  `json:"serverKey"`
-		AlwaysRelay bool    `json:"alwaysRelay"`
-		FixedPass   *string `json:"fixedPass"`
-	}
+	var req RoutingUpdate
 	if err := readJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	g.host.UpdateServerConfig(req.IDServer, req.RelayServer, req.ServerKey, req.AlwaysRelay, req.FixedPass)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	g.host.UpdateRoutingConfig(req)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": g.host.StatusSnapshot()})
 }
 
 func (g *LocalGUI) handleFavorites(w http.ResponseWriter, r *http.Request) {
@@ -323,7 +317,7 @@ func (g *LocalGUI) handleOnlineQuery(w http.ResponseWriter, r *http.Request) {
 	for i, id := range req.IDs {
 		norm[i] = protocol.NormalizeID(id)
 	}
-	online, err := g.host.Rendezvous().OnlineQuery(norm)
+	online, err := g.host.QueryOnlineMerged(norm)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error(), "online": make([]bool, len(norm))})
 		return
@@ -357,6 +351,7 @@ func (g *LocalGUI) handleConnect(w http.ResponseWriter, r *http.Request) {
 		"targetId":  cs.TargetID,
 		"mode":      cs.Mode,
 		"transport": cs.Transport,
+		"viaNode":   cs.ViaNode,
 		"hostInfo":  cs.HostInfo,
 	})
 }
@@ -474,6 +469,7 @@ func (g *LocalGUI) handleWS(w http.ResponseWriter, r *http.Request) {
 			"targetId":  cs.TargetID,
 			"mode":      cs.Mode,
 			"transport": cs.Transport,
+			"viaNode":   cs.ViaNode,
 			"hostInfo":  cs.HostInfo,
 			"tunnels":   cs.ListTunnels(),
 		},

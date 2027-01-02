@@ -7,10 +7,16 @@ const ROOT = path.resolve(import.meta.dirname, "..");
 const DIST = path.join(ROOT, "dist");
 const STAGE = path.join(DIST, "_stage");
 
-const VERSION = process.env.PULSEDESK_VERSION || "1.0.0";
+const VERSION = process.env.PULSEDESK_VERSION || "1.1.0";
 const BAKED_SERVER = process.env.PULSEDESK_SERVER || "";
 const BAKED_RELAY = process.env.PULSEDESK_RELAY || "";
 const BAKED_KEY = process.env.PULSEDESK_KEY || "";
+const BAKED_CN_SERVER = process.env.PULSEDESK_CN_SERVER || BAKED_SERVER;
+const BAKED_CN_RELAY = process.env.PULSEDESK_CN_RELAY || BAKED_RELAY;
+const BAKED_CN_KEY = process.env.PULSEDESK_CN_KEY || BAKED_KEY;
+const BAKED_GLOBAL_SERVER = process.env.PULSEDESK_GLOBAL_SERVER || "";
+const BAKED_GLOBAL_RELAY = process.env.PULSEDESK_GLOBAL_RELAY || "";
+const BAKED_GLOBAL_KEY = process.env.PULSEDESK_GLOBAL_KEY || "";
 
 const serverLD = `-s -w -X main.version=${VERSION}`;
 const clientLD = [
@@ -19,6 +25,12 @@ const clientLD = [
   BAKED_SERVER ? `-X main.defaultServer=${BAKED_SERVER}` : "",
   BAKED_RELAY ? `-X main.defaultRelay=${BAKED_RELAY}` : "",
   BAKED_KEY ? `-X main.defaultKey=${BAKED_KEY}` : "",
+  BAKED_CN_SERVER ? `-X main.defaultCNServer=${BAKED_CN_SERVER}` : "",
+  BAKED_CN_RELAY ? `-X main.defaultCNRelay=${BAKED_CN_RELAY}` : "",
+  BAKED_CN_KEY ? `-X main.defaultCNKey=${BAKED_CN_KEY}` : "",
+  BAKED_GLOBAL_SERVER ? `-X main.defaultGlobalServer=${BAKED_GLOBAL_SERVER}` : "",
+  BAKED_GLOBAL_RELAY ? `-X main.defaultGlobalRelay=${BAKED_GLOBAL_RELAY}` : "",
+  BAKED_GLOBAL_KEY ? `-X main.defaultGlobalKey=${BAKED_GLOBAL_KEY}` : "",
 ]
   .filter(Boolean)
   .join(" ");
@@ -51,12 +63,13 @@ function main() {
 
   const artifacts = [];
 
-  // 1-2. VPS server tarballs (linux/amd64, linux/arm64)
+  // 1-2. VPS & Cloud server tarballs (linux/amd64, linux/arm64)
   for (const arch of ["amd64", "arm64"]) {
     const dir = path.join(STAGE, `server-${arch}`);
     fs.mkdirSync(dir, { recursive: true });
     goBuild("linux", arch, "./cmd/hbbs", path.join(dir, "pulsedesk-hbbs"), serverLD);
     goBuild("linux", arch, "./cmd/hbbr", path.join(dir, "pulsedesk-hbbr"), serverLD);
+    goBuild("linux", arch, "./cmd/cloudserver", path.join(dir, "pulsedesk-cloud"), serverLD);
     goBuild("linux", arch, "./cmd/pulsedesk-utils", path.join(dir, "pulsedesk-utils"), serverLD);
     for (const f of ["install-vps.sh", "pulsedesk-hbbs.service", "pulsedesk-hbbr.service", "docker-compose.yml", "Dockerfile.server"]) {
       fs.copyFileSync(path.join(ROOT, "deploy", f), path.join(dir, f));

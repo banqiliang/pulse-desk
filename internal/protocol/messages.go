@@ -14,6 +14,14 @@ type NatReply struct {
 	ObservedPort int    `json:"observedPort"`
 }
 
+type GeoReply struct {
+	OK              bool   `json:"ok"`
+	ObservedIP      string `json:"observedIp"`
+	Country         string `json:"country"`
+	IsMainlandChina bool   `json:"isMainlandChina"`
+	RecommendedNode string `json:"recommendedNode"`
+}
+
 type RegisterPeerUDP struct {
 	Type string `json:"type"` // "register" | "nat"
 	ID   string `json:"id,omitempty"`

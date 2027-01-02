@@ -52,15 +52,53 @@ func (id Identity) PublicKey() ed25519.PublicKey {
 	return ed25519.PublicKey(b)
 }
 
-// ClientConfig persists non-secret VPS settings and address book entries.
+// ClientConfig persists non-secret server routing settings and address book entries.
 // Passwords (both local fixed password and remote peer passwords) are NEVER saved here.
 type ClientConfig struct {
-	IDServer    string          `json:"idServer"`
-	RelayServer string          `json:"relayServer"`
-	ServerKey   string          `json:"serverKey"`
-	AlwaysRelay bool            `json:"alwaysRelay"`
-	Favorites   []FavoriteEntry `json:"favorites"`
-	Recents     []RecentEntry   `json:"recents"`
+	RegionMode   string          `json:"regionMode,omitempty"` // "auto" | "cn" | "global" | "custom"
+	CNServer     string          `json:"cnServer,omitempty"`
+	CNRelay      string          `json:"cnRelay,omitempty"`
+	CNKey        string          `json:"cnKey,omitempty"`
+	GlobalServer string          `json:"globalServer,omitempty"`
+	GlobalRelay  string          `json:"globalRelay,omitempty"`
+	GlobalKey    string          `json:"globalKey,omitempty"`
+	IDServer     string          `json:"idServer"`
+	RelayServer  string          `json:"relayServer"`
+	ServerKey    string          `json:"serverKey"`
+	AlwaysRelay  bool            `json:"alwaysRelay"`
+	Favorites    []FavoriteEntry `json:"favorites"`
+	Recents      []RecentEntry   `json:"recents"`
+}
+
+type DefaultRoutingConfig struct {
+	RegionMode     string
+	RegionExplicit bool
+	ServerExplicit bool
+	CNServer       string
+	CNRelay        string
+	CNKey          string
+	GlobalServer   string
+	GlobalRelay    string
+	GlobalKey      string
+	CustomServer   string
+	CustomRelay    string
+	CustomKey      string
+	AlwaysRelay    bool
+}
+
+type RoutingUpdate struct {
+	RegionMode   string  `json:"regionMode"`
+	CNServer     string  `json:"cnServer"`
+	CNRelay      string  `json:"cnRelay"`
+	CNKey        string  `json:"cnKey"`
+	GlobalServer string  `json:"globalServer"`
+	GlobalRelay  string  `json:"globalRelay"`
+	GlobalKey    string  `json:"globalKey"`
+	IDServer     string  `json:"idServer"`
+	RelayServer  string  `json:"relayServer"`
+	ServerKey    string  `json:"serverKey"`
+	AlwaysRelay  bool    `json:"alwaysRelay"`
+	FixedPass    *string `json:"fixedPass,omitempty"`
 }
 
 type ConfigStore struct {
@@ -101,17 +139,67 @@ func newFreshIdentity() (Identity, error) {
 	}, nil
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func NewConfigStore(ephemeral bool, defaultServer, defaultRelay, defaultKey string, defaultAlwaysRelay bool) (*ConfigStore, error) {
+	srv := strings.TrimSpace(defaultServer)
+	return NewConfigStoreDual(ephemeral, DefaultRoutingConfig{
+		RegionMode:     "custom",
+		ServerExplicit: srv != "",
+		CustomServer:   srv,
+		CustomRelay:    strings.TrimSpace(defaultRelay),
+		CustomKey:      strings.TrimSpace(defaultKey),
+		AlwaysRelay:    defaultAlwaysRelay,
+	})
+}
+
+func NewConfigStoreDual(ephemeral bool, def DefaultRoutingConfig) (*ConfigStore, error) {
+	defCNServer := strings.TrimSpace(def.CNServer)
+	defCNRelay := strings.TrimSpace(def.CNRelay)
+	defCNKey := strings.TrimSpace(def.CNKey)
+	defGlobalServer := strings.TrimSpace(def.GlobalServer)
+	defGlobalRelay := strings.TrimSpace(def.GlobalRelay)
+	defGlobalKey := strings.TrimSpace(def.GlobalKey)
+	defCustomServer := strings.TrimSpace(def.CustomServer)
+	defCustomRelay := strings.TrimSpace(def.CustomRelay)
+	defCustomKey := strings.TrimSpace(def.CustomKey)
+
+	initialMode := NormalizeRegionMode(def.RegionMode)
+	if def.RegionMode == "" {
+		if defCNServer != "" || defGlobalServer != "" {
+			initialMode = "auto"
+		} else {
+			initialMode = "custom"
+		}
+	}
+	if def.ServerExplicit {
+		initialMode = "custom"
+	}
+
 	cs := &ConfigStore{
 		ephemeral: ephemeral,
 		dir:       defaultConfigDir(),
 		cfg: ClientConfig{
-			IDServer:    strings.TrimSpace(defaultServer),
-			RelayServer: strings.TrimSpace(defaultRelay),
-			ServerKey:   strings.TrimSpace(defaultKey),
-			AlwaysRelay: defaultAlwaysRelay,
-			Favorites:   []FavoriteEntry{},
-			Recents:     []RecentEntry{},
+			RegionMode:   initialMode,
+			CNServer:     defCNServer,
+			CNRelay:      defCNRelay,
+			CNKey:        defCNKey,
+			GlobalServer: defGlobalServer,
+			GlobalRelay:  defGlobalRelay,
+			GlobalKey:    defGlobalKey,
+			IDServer:     firstNonEmpty(defCustomServer, defCNServer, defGlobalServer),
+			RelayServer:  firstNonEmpty(defCustomRelay, defCNRelay, defGlobalRelay),
+			ServerKey:    firstNonEmpty(defCustomKey, defCNKey, defGlobalKey),
+			AlwaysRelay:  def.AlwaysRelay,
+			Favorites:    []FavoriteEntry{},
+			Recents:      []RecentEntry{},
 		},
 	}
 
@@ -126,16 +214,42 @@ func NewConfigStore(ephemeral bool, defaultServer, defaultRelay, defaultKey stri
 			if raw, err := os.ReadFile(filepath.Join(cs.dir, "config.json")); err == nil {
 				var loaded ClientConfig
 				if json.Unmarshal(raw, &loaded) == nil {
-					if cs.cfg.IDServer == "" {
-						cs.cfg.IDServer = strings.TrimSpace(loaded.IDServer)
+					if loaded.CNServer != "" {
+						cs.cfg.CNServer = strings.TrimSpace(loaded.CNServer)
+						cs.cfg.CNRelay = strings.TrimSpace(loaded.CNRelay)
+						cs.cfg.CNKey = strings.TrimSpace(loaded.CNKey)
 					}
-					if cs.cfg.RelayServer == "" {
-						cs.cfg.RelayServer = strings.TrimSpace(loaded.RelayServer)
+					if loaded.GlobalServer != "" {
+						cs.cfg.GlobalServer = strings.TrimSpace(loaded.GlobalServer)
+						cs.cfg.GlobalRelay = strings.TrimSpace(loaded.GlobalRelay)
+						cs.cfg.GlobalKey = strings.TrimSpace(loaded.GlobalKey)
 					}
-					if cs.cfg.ServerKey == "" {
-						cs.cfg.ServerKey = strings.TrimSpace(loaded.ServerKey)
+					if !def.ServerExplicit {
+						if loaded.IDServer != "" {
+							cs.cfg.IDServer = strings.TrimSpace(loaded.IDServer)
+						}
+						if loaded.RelayServer != "" {
+							cs.cfg.RelayServer = strings.TrimSpace(loaded.RelayServer)
+						}
+						if loaded.ServerKey != "" {
+							cs.cfg.ServerKey = strings.TrimSpace(loaded.ServerKey)
+						}
 					}
-					if !defaultAlwaysRelay {
+					if !def.RegionExplicit && !def.ServerExplicit {
+						if loaded.RegionMode != "" {
+							cs.cfg.RegionMode = NormalizeRegionMode(loaded.RegionMode)
+						} else {
+							// Seamless upgrade from v1.0.x single-server config.json
+							hasDual := cs.cfg.CNServer != "" || cs.cfg.GlobalServer != ""
+							legacySrv := strings.TrimSpace(loaded.IDServer)
+							if hasDual && (legacySrv == "" || legacySrv == cs.cfg.CNServer || legacySrv == cs.cfg.GlobalServer) {
+								cs.cfg.RegionMode = "auto"
+							} else if legacySrv != "" {
+								cs.cfg.RegionMode = "custom"
+							}
+						}
+					}
+					if !def.AlwaysRelay {
 						cs.cfg.AlwaysRelay = loaded.AlwaysRelay
 					}
 					if loaded.Favorites != nil {
@@ -208,15 +322,41 @@ func (cs *ConfigStore) Config() ClientConfig {
 	return cp
 }
 
-func (cs *ConfigStore) UpdateServer(idServer, relayServer, serverKey string, alwaysRelay bool) ClientConfig {
+func (cs *ConfigStore) UpdateRouting(up RoutingUpdate) ClientConfig {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	cs.cfg.IDServer = strings.TrimSpace(idServer)
-	cs.cfg.RelayServer = strings.TrimSpace(relayServer)
-	cs.cfg.ServerKey = strings.TrimSpace(serverKey)
-	cs.cfg.AlwaysRelay = alwaysRelay
+	if strings.TrimSpace(up.RegionMode) == "" {
+		// Backward-compatible legacy update payload ({idServer, relayServer, serverKey, alwaysRelay})
+		cs.cfg.RegionMode = "custom"
+		cs.cfg.IDServer = strings.TrimSpace(up.IDServer)
+		cs.cfg.RelayServer = strings.TrimSpace(up.RelayServer)
+		cs.cfg.ServerKey = strings.TrimSpace(up.ServerKey)
+		cs.cfg.AlwaysRelay = up.AlwaysRelay
+	} else {
+		cs.cfg.RegionMode = NormalizeRegionMode(up.RegionMode)
+		cs.cfg.CNServer = strings.TrimSpace(up.CNServer)
+		cs.cfg.CNRelay = strings.TrimSpace(up.CNRelay)
+		cs.cfg.CNKey = strings.TrimSpace(up.CNKey)
+		cs.cfg.GlobalServer = strings.TrimSpace(up.GlobalServer)
+		cs.cfg.GlobalRelay = strings.TrimSpace(up.GlobalRelay)
+		cs.cfg.GlobalKey = strings.TrimSpace(up.GlobalKey)
+		cs.cfg.IDServer = strings.TrimSpace(up.IDServer)
+		cs.cfg.RelayServer = strings.TrimSpace(up.RelayServer)
+		cs.cfg.ServerKey = strings.TrimSpace(up.ServerKey)
+		cs.cfg.AlwaysRelay = up.AlwaysRelay
+	}
 	cs.saveConfigLocked()
 	return cs.cfg
+}
+
+func (cs *ConfigStore) UpdateServer(idServer, relayServer, serverKey string, alwaysRelay bool) ClientConfig {
+	return cs.UpdateRouting(RoutingUpdate{
+		RegionMode:  "custom",
+		IDServer:    idServer,
+		RelayServer: relayServer,
+		ServerKey:   serverKey,
+		AlwaysRelay: alwaysRelay,
+	})
 }
 
 func (cs *ConfigStore) UpsertFavorite(id, alias string, nowMs int64) []FavoriteEntry {
