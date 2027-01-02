@@ -103,6 +103,14 @@ func InjectMouse(op string, nx, ny float64, button string, deltaY float64, width
 	}
 }
 
+func isSimpleAlnumKey(k string) bool {
+	if len(k) != 1 {
+		return false
+	}
+	c := k[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
 func InjectKey(op, key, text string) {
 	if !hasTool("xdotool") {
 		if op == "text" && text != "" && hasTool("wtype") {
@@ -117,15 +125,28 @@ func InjectKey(op, key, text string) {
 		}
 	case "press":
 		if key != "" {
-			_ = exec.Command("xdotool", "key", mapXdoKey(key)).Run()
+			mapped := mapXdoKey(key)
+			if mapped == key && len([]rune(key)) == 1 && !isSimpleAlnumKey(key) {
+				_ = exec.Command("xdotool", "type", "--delay", "0", "--", key).Run()
+			} else {
+				_ = exec.Command("xdotool", "key", mapped).Run()
+			}
 		}
 	case "down":
 		if key != "" {
-			_ = exec.Command("xdotool", "keydown", mapXdoKey(key)).Run()
+			mapped := mapXdoKey(key)
+			if mapped == key && len([]rune(key)) == 1 && !isSimpleAlnumKey(key) {
+				_ = exec.Command("xdotool", "type", "--delay", "0", "--", key).Run()
+			} else {
+				_ = exec.Command("xdotool", "keydown", mapped).Run()
+			}
 		}
 	case "up":
 		if key != "" {
-			_ = exec.Command("xdotool", "keyup", mapXdoKey(key)).Run()
+			mapped := mapXdoKey(key)
+			if mapped != key || isSimpleAlnumKey(key) {
+				_ = exec.Command("xdotool", "keyup", mapped).Run()
+			}
 		}
 	}
 }

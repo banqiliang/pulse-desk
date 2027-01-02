@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"pulsedesk/internal/protocol"
@@ -24,13 +25,15 @@ var uiAppJS []byte
 var uiIconPNG []byte
 
 type LocalGUI struct {
-	host   *HostEngine
-	ctrl   *ControllerManager
-	token  string
-	addr   string
-	port   int
-	srv    *http.Server
-	exitFn func()
+	host       *HostEngine
+	ctrl       *ControllerManager
+	token      string
+	addr       string
+	port       int
+	srv        *http.Server
+	exitFn     func()
+	wsMu       sync.Mutex
+	wsAttached map[string]bool
 }
 
 func StartLocalGUI(host *HostEngine, ctrl *ControllerManager, exitFn func()) (*LocalGUI, error) {
@@ -41,12 +44,13 @@ func StartLocalGUI(host *HostEngine, ctrl *ControllerManager, exitFn func()) (*L
 	port := ln.Addr().(*net.TCPAddr).Port
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	g := &LocalGUI{
-		host:   host,
-		ctrl:   ctrl,
-		token:  protocol.RandomHex(32),
-		addr:   addr,
-		port:   port,
-		exitFn: exitFn,
+		host:       host,
+		ctrl:       ctrl,
+		token:      protocol.RandomHex(32),
+		addr:       addr,
+		port:       port,
+		exitFn:     exitFn,
+		wsAttached: make(map[string]bool),
 	}
 
 	mux := http.NewServeMux()
@@ -156,6 +160,7 @@ func (g *LocalGUI) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.setSecurityHeaders(w)
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(uiIndexHTML)
 }
@@ -166,6 +171,7 @@ func (g *LocalGUI) handleJS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.setSecurityHeaders(w)
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	_, _ = w.Write(uiAppJS)
 }
@@ -349,6 +355,15 @@ func (g *LocalGUI) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	sid := cs.ID
+	time.AfterFunc(15*time.Second, func() {
+		g.wsMu.Lock()
+		attached := g.wsAttached[sid]
+		g.wsMu.Unlock()
+		if !attached {
+			g.ctrl.Disconnect(sid)
+		}
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"sessionId": cs.ID,
@@ -463,7 +478,26 @@ func (g *LocalGUI) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer ws.Close()
+
+	g.wsMu.Lock()
+	g.wsAttached[cs.ID] = true
+	g.wsMu.Unlock()
+
+	wsDone := make(chan struct{})
+	var wsDoneOnce sync.Once
+	closeWSDone := func() {
+		wsDoneOnce.Do(func() { close(wsDone) })
+	}
+
+	defer func() {
+		closeWSDone()
+		cs.SetHandlers(nil, nil, nil)
+		_ = ws.Close()
+		g.wsMu.Lock()
+		delete(g.wsAttached, cs.ID)
+		g.wsMu.Unlock()
+		g.ctrl.Disconnect(cs.ID)
+	}()
 
 	// Send initial session metadata
 	meta, _ := json.Marshal(protocol.SessionEnvelope{
@@ -480,7 +514,22 @@ func (g *LocalGUI) handleWS(w http.ResponseWriter, r *http.Request) {
 	})
 	_ = ws.WriteText(meta)
 
-	done := make(chan struct{})
+	// 1-slot conflating frame queue prevents background browser tab throttling from stalling E2EE readLoop
+	frameCh := make(chan []byte, 1)
+	go func() {
+		for {
+			select {
+			case <-wsDone:
+				return
+			case f := <-frameCh:
+				if ws.WriteBinary(f) != nil {
+					_ = ws.Close()
+					return
+				}
+			}
+		}
+	}()
+
 	cs.SetHandlers(
 		func(env protocol.SessionEnvelope) {
 			b, err := json.Marshal(env)
@@ -489,7 +538,19 @@ func (g *LocalGUI) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		func(frame []byte) {
-			_ = ws.WriteBinary(frame)
+			cp := append([]byte(nil), frame...)
+			select {
+			case frameCh <- cp:
+			default:
+				select {
+				case <-frameCh:
+				default:
+				}
+				select {
+				case frameCh <- cp:
+				default:
+				}
+			}
 		},
 		func(reason string) {
 			b, _ := json.Marshal(protocol.SessionEnvelope{
@@ -498,11 +559,7 @@ func (g *LocalGUI) handleWS(w http.ResponseWriter, r *http.Request) {
 			})
 			_ = ws.WriteText(b)
 			_ = ws.Close()
-			select {
-			case <-done:
-			default:
-				close(done)
-			}
+			closeWSDone()
 		},
 	)
 

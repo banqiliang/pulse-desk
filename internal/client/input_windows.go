@@ -186,6 +186,8 @@ func InjectKey(op, key, text string) {
 	case "down":
 		if vk := mapWinVK(key); vk != 0 {
 			sendVK(vk, false)
+		} else if len([]rune(key)) == 1 {
+			sendUnicode(key)
 		}
 	case "up":
 		if vk := mapWinVK(key); vk != 0 {

@@ -4,7 +4,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"strconv"
@@ -211,6 +210,11 @@ func (r *HBBRServer) HandleStream(conn net.Conn, ip string) {
 		r.bridge(peer.conn, conn)
 		return
 	}
+	if len(r.waiting) >= 4096 {
+		r.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
 
 	gen := r.genSeq.Add(1)
 	leg := &waitingLeg{
@@ -239,9 +243,11 @@ func (r *HBBRServer) bridge(a, b net.Conn) {
 	defer b.Close()
 
 	// Send 1-byte paired ACK to both legs so clients immediately begin E2EE handshake
+	_ = a.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if _, err := a.Write([]byte{0x01}); err != nil {
 		return
 	}
+	_ = b.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if _, err := b.Write([]byte{0x01}); err != nil {
 		return
 	}
@@ -253,7 +259,7 @@ func (r *HBBRServer) bridge(a, b net.Conn) {
 	copySide := func(dst, src net.Conn) {
 		buf := make([]byte, 32*1024)
 		for {
-			_ = src.SetReadDeadline(time.Now().Add(60 * time.Second))
+			_ = src.SetReadDeadline(time.Now().Add(180 * time.Second))
 			n, rerr := src.Read(buf)
 			if n > 0 {
 				sessTB.Wait(n)
@@ -265,9 +271,6 @@ func (r *HBBRServer) bridge(a, b net.Conn) {
 				r.RelayedBytes.Add(int64(n))
 			}
 			if rerr != nil {
-				if rerr != io.EOF {
-					return
-				}
 				return
 			}
 		}

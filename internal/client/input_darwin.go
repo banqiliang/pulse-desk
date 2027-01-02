@@ -68,7 +68,7 @@ func InjectKey(op, key, text string) {
 		runJXA(`ObjC.import('stdlib'); var t = $.getenv('WEBPULSE_TEXT'); Application('System Events').keystroke(t);`, "WEBPULSE_TEXT="+text)
 		return
 	}
-	if op != "press" || key == "" {
+	if (op != "press" && op != "down") || key == "" {
 		return
 	}
 	code := -1

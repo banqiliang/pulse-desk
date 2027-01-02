@@ -2,7 +2,7 @@
 
 灵感源于 **RustDesk (`hbbs` / `hbbr`)** 架构，服务端与桌面端采用 **100% 纯 Go 1.24 标准库（零第三方 Go 依赖、`CGO_ENABLED=0`）** 实现，移动端采用 **Flutter + 原生 Kotlin/Swift 双向桥接 + 浏览器原生 WebCrypto 免签 PWA** 实现，支持 **中国大陆自建 VPS（TCP/UDP）+ 海外 Google Cloud（HTTPS/WSS 443）双服务端智能分流与跨区双向互通**。
 
-## 全平台矩阵（v1.2.0 · 9 大发行包 + 免签 PWA）
+## 全平台矩阵（v1.2.1 · 9 大发行包 + 免签 PWA）
 
 | 平台 | 发行包 / 入口 | 控制其他设备（主控） | 被其他设备远程控制（被控） |
 | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ pulsedesk-utils doctor 127.0.0.1
 ### 2. 海外 Google Cloud Run 部署 (`pulsedesk-cloud` + 免签 WebCrypto PWA)
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-  -ldflags="-s -w -X main.version=1.2.0 -X main.defaultCNBridgeHBBS=<大陆VPS_IP>:21116 -X main.defaultCNBridgeHBBR=<大陆VPS_IP>:21117 -X main.defaultCNBridgeKey=<大陆VPS公钥>" \
+  -ldflags="-s -w -X main.version=1.2.1 -X main.defaultCNBridgeHBBS=<大陆VPS_IP>:21116 -X main.defaultCNBridgeHBBR=<大陆VPS_IP>:21117 -X main.defaultCNBridgeKey=<大陆VPS公钥>" \
   -o server ./cmd/cloudserver
 gcloud run deploy pulsedesk-global --source . --region us-west1 --allow-unauthenticated --timeout=3600
 pulsedesk-utils doctor "https://<your-cloud-run-url>"

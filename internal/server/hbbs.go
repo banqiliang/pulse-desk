@@ -30,8 +30,9 @@ type HBBSConfig struct {
 }
 
 type peerSink struct {
-	conn    net.Conn
-	writeMu sync.Mutex
+	conn      net.Conn
+	relayHint string
+	writeMu   sync.Mutex
 }
 
 func (s *peerSink) Send(msg protocol.RendezvousMsg) error {
@@ -345,7 +346,7 @@ func (h *HBBSServer) HandleStream(conn net.Conn, remoteIP string, remotePort int
 		remoteIP = ip
 		remotePort, _ = strconv.Atoi(portStr)
 	}
-	sink := &peerSink{conn: conn}
+	sink := &peerSink{conn: conn, relayHint: localHost}
 	var subscribedID string
 
 	defer func() {
@@ -466,7 +467,11 @@ func (h *HBBSServer) HandleStream(conn net.Conn, remoteIP string, remotePort int
 			}
 
 			sessionUUID := protocol.RandomHex(16)
-			relayAddr := h.pickRelay(localHost)
+			relayHint := targetSink.relayHint
+			if relayHint == "" {
+				relayHint = localHost
+			}
+			relayAddr := h.pickRelay(relayHint)
 			mode := "relay"
 			var directAddrs []string
 

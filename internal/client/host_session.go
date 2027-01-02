@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -39,20 +40,23 @@ type ActivityEntry struct {
 }
 
 type hostActiveSession struct {
-	id        string
-	remoteIP  string
-	transport string
-	mode      string
-	econn     *protocol.EncryptedConn
-	paused    atomic.Bool
-	fps       atomic.Int32
-	quality   atomic.Int32
-	keyframe  chan struct{}
-	termMgr   *TerminalManager
-	tunHost   *TunnelHost
-	fsJail    *PathJail
-	closeOnce sync.Once
-	closedCh  chan struct{}
+	id           string
+	remoteIP     string
+	transport    string
+	mode         string
+	econn        *protocol.EncryptedConn
+	paused       atomic.Bool
+	fps          atomic.Int32
+	quality      atomic.Int32
+	ackSupported atomic.Bool
+	lastAckSeq   atomic.Uint32
+	forceFull    atomic.Bool
+	keyframe     chan struct{}
+	termMgr      *TerminalManager
+	tunHost      *TunnelHost
+	fsJail       *PathJail
+	closeOnce    sync.Once
+	closedCh     chan struct{}
 }
 
 func (s *hostActiveSession) close(sendKick bool, reason string) {
@@ -519,7 +523,7 @@ func (he *HostEngine) acceptDirectLoop() {
 		if err != nil {
 			return
 		}
-		go he.servePeerConnWithSource(conn, "direct", true)
+		go he.servePeerConnWithSource(conn, "direct", true, "")
 	}
 }
 
@@ -545,7 +549,7 @@ func (he *HostEngine) handleIncomingFromNode(inc protocol.IncomingSessionPush, f
 	if ep.Node == "global" || ep.Node == "cn" {
 		transport = "relay:" + ep.Node
 	}
-	he.servePeerConnWithSource(conn, transport, fromPrimary)
+	he.servePeerConnWithSource(conn, transport, fromPrimary, inc.FromIP)
 }
 
 func (he *HostEngine) isLocked(ip string) bool {
@@ -563,15 +567,23 @@ func (he *HostEngine) isLocked(ip string) bool {
 }
 
 func (he *HostEngine) recordFail(ip string) {
+	now := time.Now()
 	he.mu.Lock()
 	defer he.mu.Unlock()
+	if len(he.fails) > 1024 {
+		for k, v := range he.fails {
+			if now.After(v.until) {
+				delete(he.fails, k)
+			}
+		}
+	}
 	fb := he.fails[ip]
-	if fb == nil || time.Now().After(fb.until) {
-		fb = &failBucket{until: time.Now().Add(5 * time.Minute)}
+	if fb == nil || now.After(fb.until) {
+		fb = &failBucket{until: now.Add(5 * time.Minute)}
 		he.fails[ip] = fb
 	}
 	fb.count++
-	fb.until = time.Now().Add(5 * time.Minute)
+	fb.until = now.Add(5 * time.Minute)
 }
 
 func (he *HostEngine) clearFail(ip string) {
@@ -608,10 +620,13 @@ func (he *HostEngine) collectServerCerts(preferPrimary bool) ([]byte, [][]byte) 
 	return list[0], list[1:]
 }
 
-func (he *HostEngine) servePeerConnWithSource(raw net.Conn, transport string, preferPrimary bool) {
-	remoteIP, _, _ := net.SplitHostPort(raw.RemoteAddr().String())
+func (he *HostEngine) servePeerConnWithSource(raw net.Conn, transport string, preferPrimary bool, reportedIP string) {
+	remoteIP := strings.TrimSpace(reportedIP)
 	if remoteIP == "" {
-		remoteIP = raw.RemoteAddr().String()
+		remoteIP, _, _ = net.SplitHostPort(raw.RemoteAddr().String())
+		if remoteIP == "" {
+			remoteIP = raw.RemoteAddr().String()
+		}
 	}
 	primaryCert, altCerts := he.collectServerCerts(preferPrimary)
 
@@ -786,14 +801,27 @@ func (he *HostEngine) servePeerConnWithSource(raw net.Conn, transport string, pr
 			sess.paused.Store(true)
 		case msg.Type == "desktop.resume":
 			sess.paused.Store(false)
+			sess.forceFull.Store(true)
 			select {
 			case sess.keyframe <- struct{}{}:
 			default:
 			}
 		case msg.Type == "desktop.keyframe":
+			sess.forceFull.Store(true)
 			select {
 			case sess.keyframe <- struct{}{}:
 			default:
+			}
+		case msg.Type == "desktop.ack":
+			ackSeq := uint32(protocol.PayloadFloat(msg.Payload, "seq", 0))
+			if ackSeq > 0 {
+				sess.ackSupported.Store(true)
+				for {
+					cur := sess.lastAckSeq.Load()
+					if ackSeq <= cur || sess.lastAckSeq.CompareAndSwap(cur, ackSeq) {
+						break
+					}
+				}
 			}
 		case msg.Type == "desktop.config":
 			if f := int(protocol.PayloadFloat(msg.Payload, "fps", 0)); f >= 1 && f <= 30 {
@@ -801,6 +829,7 @@ func (he *HostEngine) servePeerConnWithSource(raw net.Conn, transport string, pr
 			}
 			if q := int(protocol.PayloadFloat(msg.Payload, "quality", 0)); q >= 25 && q <= 95 {
 				sess.quality.Store(int32(q))
+				sess.forceFull.Store(true)
 			}
 		case msg.Type == "input.mouse":
 			if he.canControl(sess) {
@@ -872,6 +901,10 @@ func (he *HostEngine) captureLoop(sess *hostActiveSession) {
 		hadErr      bool
 		loggedErr   bool
 		lastErrPush time.Time
+		lastSendAt  time.Time
+		lastJPG     []byte
+		lastW       int
+		lastH       int
 	)
 
 	for {
@@ -895,6 +928,15 @@ func (he *HostEngine) captureLoop(sess *hostActiveSession) {
 		if sess.paused.Load() {
 			continue
 		}
+
+		// Closed-loop receiver backpressure: hold capture when 3 frames are already in flight
+		if sess.ackSupported.Load() {
+			ack := sess.lastAckSeq.Load()
+			if seq > ack && seq-ack >= 3 && time.Since(lastSendAt) < 1200*time.Millisecond {
+				continue
+			}
+		}
+
 		q := int(sess.quality.Load())
 		jpg, w, h, err := he.capturer.CaptureJPEG(q)
 		if err != nil || len(jpg) == 0 {
@@ -932,6 +974,16 @@ func (he *HostEngine) captureLoop(sess *hostActiveSession) {
 				},
 			})
 		}
+
+		force := sess.forceFull.Swap(false)
+		if !force && w == lastW && h == lastH && len(lastJPG) == len(jpg) && time.Since(lastSendAt) < 1500*time.Millisecond && bytes.Equal(jpg, lastJPG) {
+			continue
+		}
+		lastJPG = append(lastJPG[:0], jpg...)
+		lastW = w
+		lastH = h
+		lastSendAt = time.Now()
+
 		seq++
 		frame := protocol.PackScreenFrame(protocol.FrameTypeJPEG, 0, protocol.FlagKeyframe, uint16(w), uint16(h), seq, jpg)
 		if err := sess.econn.WriteFrame(protocol.MsgScreenFrame, frame); err != nil {

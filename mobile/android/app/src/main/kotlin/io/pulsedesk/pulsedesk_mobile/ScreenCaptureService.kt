@@ -21,9 +21,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -46,18 +47,28 @@ class ScreenCaptureService : Service() {
         private var running = false
 
         @Volatile
-        private var currentQuality = 65
-
-        private val latestFrame = AtomicReference<CapturedJpegFrame?>(null)
+        private var activeService: ScreenCaptureService? = null
 
         @Volatile
         var pendingStartCallback: ((Boolean) -> Unit)? = null
 
-        fun isCapturing(): Boolean = running
+        fun isCapturing(): Boolean = running && activeService != null
 
-        fun grabLatestFrame(quality: Int): CapturedJpegFrame? {
-            currentQuality = quality.coerceIn(25, 92)
-            return latestFrame.get()
+        fun grabLatestFrameAsync(quality: Int, callback: (CapturedJpegFrame?) -> Unit) {
+            val svc = activeService
+            val handler = svc?.captureHandler
+            if (!running || svc == null || handler == null) {
+                callback(null)
+                return
+            }
+            val clampedQ = quality.coerceIn(25, 92)
+            val posted = handler.post {
+                val frame = svc.encodeLatestOnCaptureThread(clampedQ)
+                callback(frame)
+            }
+            if (!posted) {
+                callback(null)
+            }
         }
     }
 
@@ -66,6 +77,22 @@ class ScreenCaptureService : Service() {
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+
+    private var currentCapW = 0
+    private var currentCapH = 0
+    private var currentDpi = 0
+
+    //Capture-thread owned reusable buffers (zero JPEG CPU when no controller polls frames)
+    private var rawBitmap: Bitmap? = null
+    private var rawCropW = 0
+    private var rawCropH = 0
+    private var rawFrameSeq = 0L
+
+    private var cachedJpeg: CapturedJpegFrame? = null
+    private var encodedSeq = -1L
+    private var encodedQuality = -1
+    private val reusableBaos = ByteArrayOutputStream(64 * 1024)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -73,12 +100,24 @@ class ScreenCaptureService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopCaptureInternal()
-                stopForeground(true)
+                stopForegroundCompat()
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                promoteToForeground()
+                val fgOk = try {
+                    promoteToForeground()
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!fgOk) {
+                    pendingStartCallback?.invoke(false)
+                    pendingStartCallback = null
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 @Suppress("DEPRECATION")
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -91,18 +130,30 @@ class ScreenCaptureService : Service() {
                     pendingStartCallback?.invoke(ok)
                     pendingStartCallback = null
                     if (!ok) {
-                        stopForeground(true)
+                        stopForegroundCompat()
                         stopSelf()
                     }
                 } else {
                     pendingStartCallback?.invoke(false)
                     pendingStartCallback = null
-                    stopForeground(true)
+                    stopForegroundCompat()
                     stopSelf()
                 }
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun promoteToForeground() {
@@ -157,7 +208,7 @@ class ScreenCaptureService : Service() {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dm = resources.displayMetrics
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            val bounds = wm.maximumWindowMetrics.bounds
             return Triple(max(320, bounds.width()), max(320, bounds.height()), dm.densityDpi)
         }
         val outMetrics = DisplayMetrics()
@@ -168,6 +219,117 @@ class ScreenCaptureService : Service() {
             max(320, outMetrics.heightPixels),
             outMetrics.densityDpi
         )
+    }
+
+    private fun computeCaptureDimensions(): Triple<Int, Int, Int> {
+        val (rawW, rawH, dpi) = queryPhysicalDisplay()
+        val maxEdge = 1280.0
+        val longEdge = max(rawW, rawH).toDouble()
+        val scale = if (longEdge > maxEdge) maxEdge / longEdge else 1.0
+        val capW = max(160, ((rawW * scale).roundToInt() / 2) * 2)
+        val capH = max(160, ((rawH * scale).roundToInt() / 2) * 2)
+        return Triple(capW, capH, dpi)
+    }
+
+    private fun createConfiguredReader(capW: Int, capH: Int, handler: Handler): ImageReader {
+        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+        reader.setOnImageAvailableListener({ ir ->
+            val img = try {
+                ir.acquireLatestImage()
+            } catch (_: Throwable) {
+                null
+            } ?: return@setOnImageAvailableListener
+
+            try {
+                val planes = img.planes
+                if (planes.isNotEmpty()) {
+                    val imgW = img.width
+                    val imgH = img.height
+                    val buffer = planes[0].buffer
+                    val pixelStride = planes[0].pixelStride
+                    val rowStride = planes[0].rowStride
+                    val rowPadding = rowStride - pixelStride * imgW
+                    val strideWidth = max(imgW, imgW + if (pixelStride > 0) rowPadding / pixelStride else 0)
+
+                    var bmp = rawBitmap
+                    if (bmp == null || bmp.isRecycled || bmp.width != strideWidth || bmp.height != imgH) {
+                        bmp?.recycle()
+                        bmp = Bitmap.createBitmap(strideWidth, imgH, Bitmap.Config.ARGB_8888)
+                        rawBitmap = bmp
+                    }
+                    buffer.rewind()
+                    bmp.copyPixelsFromBuffer(buffer)
+                    rawCropW = imgW
+                    rawCropH = imgH
+                    rawFrameSeq++
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    img.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }, handler)
+        return reader
+    }
+
+    private fun encodeLatestOnCaptureThread(quality: Int): CapturedJpegFrame? {
+        val src = rawBitmap ?: return null
+        if (src.isRecycled || rawFrameSeq == 0L || rawCropW <= 0 || rawCropH <= 0) {
+            return null
+        }
+        val cached = cachedJpeg
+        if (cached != null && encodedSeq == rawFrameSeq && abs(encodedQuality - quality) <= 2) {
+            return cached
+        }
+
+        return try {
+            val targetBmp = if (src.width != rawCropW || src.height != rawCropH) {
+                Bitmap.createBitmap(src, 0, 0, rawCropW, rawCropH)
+            } else {
+                src
+            }
+            reusableBaos.reset()
+            targetBmp.compress(Bitmap.CompressFormat.JPEG, quality, reusableBaos)
+            val bytes = reusableBaos.toByteArray()
+            if (targetBmp !== src) {
+                targetBmp.recycle()
+            }
+            if (bytes.isEmpty()) return null
+            val out = CapturedJpegFrame(bytes, rawCropW, rawCropH)
+            cachedJpeg = out
+            encodedSeq = rawFrameSeq
+            encodedQuality = quality
+            out
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun handleOrientationOrSizeChange() {
+        val handler = captureHandler ?: return
+        val vd = virtualDisplay ?: return
+        val (newW, newH, newDpi) = computeCaptureDimensions()
+        if (newW == currentCapW && newH == currentCapH && newDpi == currentDpi) {
+            return
+        }
+        try {
+            val oldReader = imageReader
+            val newReader = createConfiguredReader(newW, newH, handler)
+            currentCapW = newW
+            currentCapH = newH
+            currentDpi = newDpi
+            vd.resize(newW, newH, newDpi)
+            vd.surface = newReader.surface
+            imageReader = newReader
+            try {
+                oldReader?.setOnImageAvailableListener(null, null)
+                oldReader?.close()
+            } catch (_: Throwable) {
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun startProjection(resultCode: Int, resultData: Intent): Boolean {
@@ -183,71 +345,17 @@ class ScreenCaptureService : Service() {
             mp.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     stopCaptureInternal()
-                    stopForeground(true)
+                    stopForegroundCompat()
                     stopSelf()
                 }
             }, handler)
 
-            val (rawW, rawH, dpi) = queryPhysicalDisplay()
-            val maxEdge = 1280.0
-            val longEdge = max(rawW, rawH).toDouble()
-            val scale = if (longEdge > maxEdge) maxEdge / longEdge else 1.0
-            val capW = max(160, ((rawW * scale).roundToInt() / 2) * 2)
-            val capH = max(160, ((rawH * scale).roundToInt() / 2) * 2)
+            val (capW, capH, dpi) = computeCaptureDimensions()
+            currentCapW = capW
+            currentCapH = capH
+            currentDpi = dpi
 
-            val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
-            reader.setOnImageAvailableListener({ ir ->
-                val img = try {
-                    ir.acquireLatestImage()
-                } catch (_: Throwable) {
-                    null
-                } ?: return@setOnImageAvailableListener
-
-                try {
-                    val planes = img.planes
-                    if (planes.isNotEmpty()) {
-                        val buffer = planes[0].buffer
-                        val pixelStride = planes[0].pixelStride
-                        val rowStride = planes[0].rowStride
-                        val rowPadding = rowStride - pixelStride * capW
-                        val strideWidth = capW + if (pixelStride > 0) rowPadding / pixelStride else 0
-
-                        val fullBmp = Bitmap.createBitmap(
-                            max(capW, strideWidth),
-                            capH,
-                            Bitmap.Config.ARGB_8888
-                        )
-                        buffer.rewind()
-                        fullBmp.copyPixelsFromBuffer(buffer)
-
-                        val cleanBmp = if (fullBmp.width != capW) {
-                            Bitmap.createBitmap(fullBmp, 0, 0, capW, capH)
-                        } else {
-                            fullBmp
-                        }
-
-                        val baos = ByteArrayOutputStream(48 * 1024)
-                        cleanBmp.compress(
-                            Bitmap.CompressFormat.JPEG,
-                            currentQuality.coerceIn(25, 92),
-                            baos
-                        )
-                        latestFrame.set(CapturedJpegFrame(baos.toByteArray(), capW, capH))
-
-                        if (cleanBmp !== fullBmp) {
-                            cleanBmp.recycle()
-                        }
-                        fullBmp.recycle()
-                    }
-                } catch (_: Throwable) {
-                } finally {
-                    try {
-                        img.close()
-                    } catch (_: Throwable) {
-                    }
-                }
-            }, handler)
-
+            val reader = createConfiguredReader(capW, capH, handler)
             val vd = mp.createVirtualDisplay(
                 "PulseDeskVirtualDisplay",
                 capW,
@@ -259,11 +367,25 @@ class ScreenCaptureService : Service() {
                 handler
             )
 
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            val listener = object : DisplayManager.DisplayListener {
+                override fun onDisplayAdded(displayId: Int) {}
+                override fun onDisplayRemoved(displayId: Int) {}
+                override fun onDisplayChanged(displayId: Int) {
+                    if (displayId == Display.DEFAULT_DISPLAY) {
+                        handleOrientationOrSizeChange()
+                    }
+                }
+            }
+            dm.registerDisplayListener(listener, handler)
+
             projection = mp
             virtualDisplay = vd
             imageReader = reader
             captureThread = thread
             captureHandler = handler
+            displayListener = listener
+            activeService = this
             running = true
             true
         } catch (_: Throwable) {
@@ -274,7 +396,19 @@ class ScreenCaptureService : Service() {
 
     private fun stopCaptureInternal() {
         running = false
-        latestFrame.set(null)
+        if (activeService === this) {
+            activeService = null
+        }
+
+        displayListener?.let { listener ->
+            try {
+                val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+                dm.unregisterDisplayListener(listener)
+            } catch (_: Throwable) {
+            }
+        }
+        displayListener = null
+
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
@@ -294,12 +428,34 @@ class ScreenCaptureService : Service() {
         }
         projection = null
 
-        try {
-            captureThread?.quitSafely()
-        } catch (_: Throwable) {
-        }
-        captureThread = null
+        val handler = captureHandler
+        val thread = captureThread
         captureHandler = null
+        captureThread = null
+
+        if (handler != null && thread != null) {
+            handler.post {
+                try {
+                    rawBitmap?.recycle()
+                } catch (_: Throwable) {
+                }
+                rawBitmap = null
+                cachedJpeg = null
+                rawFrameSeq = 0L
+                encodedSeq = -1L
+                try {
+                    thread.quitSafely()
+                } catch (_: Throwable) {
+                }
+            }
+        } else {
+            try {
+                rawBitmap?.recycle()
+            } catch (_: Throwable) {
+            }
+            rawBitmap = null
+            cachedJpeg = null
+        }
     }
 
     override fun onDestroy() {

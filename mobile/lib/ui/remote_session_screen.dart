@@ -27,6 +27,11 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
   bool _zoomPanMode = false;
   double _cursorNx = 0.5;
   double _cursorNy = 0.5;
+  double _lastPanNx = 0.5;
+  double _lastPanNy = 0.5;
+  int _lastMoveSentMs = 0;
+  int _lastTapAtMs = 0;
+  Offset _lastTapLocalPos = Offset.zero;
   String _qualityPreset = 'balanced'; // smooth | balanced | hd
   bool _poppedOnClose = false;
 
@@ -67,8 +72,7 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
     setState(() {});
   }
 
-  ({double nx, double ny}) _localToNormalized(
-    Offset localPos,
+  ({double left, double top, double drawnW, double drawnH}) _drawnRect(
     Size boxSize,
   ) {
     final rw = _sess.remoteWidth.clamp(1, 16384).toDouble();
@@ -76,33 +80,31 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
     final scale = (boxSize.width / rw < boxSize.height / rh)
         ? (boxSize.width / rw)
         : (boxSize.height / rh);
-    final drawnW = rw * scale;
-    final drawnH = rh * scale;
+    final drawnW = (rw * scale).clamp(1.0, 16384.0);
+    final drawnH = (rh * scale).clamp(1.0, 16384.0);
     final left = (boxSize.width - drawnW) * 0.5;
     final top = (boxSize.height - drawnH) * 0.5;
+    return (left: left, top: top, drawnW: drawnW, drawnH: drawnH);
+  }
 
-    final nx = ((localPos.dx - left) / (drawnW <= 0 ? 1 : drawnW)).clamp(
-      0.0,
-      1.0,
-    );
-    final ny = ((localPos.dy - top) / (drawnH <= 0 ? 1 : drawnH)).clamp(
-      0.0,
-      1.0,
-    );
-    return (nx: nx, ny: ny);
+  ({double nx, double ny, bool inside}) _localToNormalized(
+    Offset localPos,
+    Size boxSize,
+  ) {
+    final r = _drawnRect(boxSize);
+    final inside =
+        localPos.dx >= r.left &&
+        localPos.dx <= r.left + r.drawnW &&
+        localPos.dy >= r.top &&
+        localPos.dy <= r.top + r.drawnH;
+    final nx = ((localPos.dx - r.left) / r.drawnW).clamp(0.0, 1.0);
+    final ny = ((localPos.dy - r.top) / r.drawnH).clamp(0.0, 1.0);
+    return (nx: nx, ny: ny, inside: inside);
   }
 
   Offset _normalizedToLocal(double nx, double ny, Size boxSize) {
-    final rw = _sess.remoteWidth.clamp(1, 16384).toDouble();
-    final rh = _sess.remoteHeight.clamp(1, 16384).toDouble();
-    final scale = (boxSize.width / rw < boxSize.height / rh)
-        ? (boxSize.width / rw)
-        : (boxSize.height / rh);
-    final drawnW = rw * scale;
-    final drawnH = rh * scale;
-    final left = (boxSize.width - drawnW) * 0.5;
-    final top = (boxSize.height - drawnH) * 0.5;
-    return Offset(left + nx * drawnW, top + ny * drawnH);
+    final r = _drawnRect(boxSize);
+    return Offset(r.left + nx * r.drawnW, r.top + ny * r.drawnH);
   }
 
   Future<void> _applyQualityPreset(String preset) async {
@@ -229,7 +231,10 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
           ),
         );
       },
-    );
+    ).whenComplete(() {
+      textCtrl.dispose();
+      clipCtrl.dispose();
+    });
   }
 
   void _openShortcutsSheet() {
@@ -310,7 +315,11 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
         session: _sess,
         localSharedFilesDir: widget.localSharedFilesDir,
       ),
-    );
+    ).whenComplete(() {
+      if (!_sess.isClosed) {
+        unawaited(_sess.requestKeyframe());
+      }
+    });
   }
 
   void _openTerminalSheet() {
@@ -319,7 +328,11 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
       isScrollControlled: true,
       backgroundColor: const Color(0xFF0E141B),
       builder: (ctx) => _RemoteTerminalSheet(session: _sess),
-    );
+    ).whenComplete(() {
+      if (!_sess.isClosed) {
+        unawaited(_sess.requestKeyframe());
+      }
+    });
   }
 
   Widget _buildViewport() {
@@ -371,162 +384,171 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
     return LayoutBuilder(
       builder: (ctx, constraints) {
         final boxSize = Size(constraints.maxWidth, constraints.maxHeight);
+        final rect = _drawnRect(boxSize);
 
         if (_trackpadMode) {
           final cursorOffset = _normalizedToLocal(_cursorNx, _cursorNy, boxSize);
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onPanUpdate: (details) {
-              final dx = details.delta.dx / boxSize.width.clamp(120.0, 4096.0);
-              final dy = details.delta.dy / boxSize.height.clamp(120.0, 4096.0);
-              setState(() {
-                _cursorNx = (_cursorNx + dx * 1.35).clamp(0.0, 1.0);
-                _cursorNy = (_cursorNy + dy * 1.35).clamp(0.0, 1.0);
-              });
-              unawaited(
-                _sess.sendMouse(op: 'move', nx: _cursorNx, ny: _cursorNy),
-              );
-            },
-            onTap: () {
-              unawaited(
-                _sess.sendMouse(
-                  op: 'click',
-                  nx: _cursorNx,
-                  ny: _cursorNy,
-                  button: 'left',
-                ),
-              );
-            },
-            onDoubleTap: () {
-              unawaited(
-                _sess.sendMouse(
-                  op: 'dblclick',
-                  nx: _cursorNx,
-                  ny: _cursorNy,
-                  button: 'left',
-                ),
-              );
-            },
-            onLongPress: () {
-              unawaited(
-                _sess.sendMouse(
-                  op: 'click',
-                  nx: _cursorNx,
-                  ny: _cursorNy,
-                  button: 'right',
-                ),
-              );
-            },
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                remoteImage,
-                Positioned(
-                  left: cursorOffset.dx - 11,
-                  top: cursorOffset.dy - 11,
-                  child: IgnorePointer(
-                    child: Container(
-                      width: 22,
-                      height: 22,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: const Color(0x5514B8A6),
-                        border: Border.all(
-                          color: const Color(0xFF2DD4BF),
-                          width: 2,
-                        ),
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onPanUpdate: (details) {
+                  final dx = details.delta.dx / rect.drawnW.clamp(120.0, 4096.0);
+                  final dy = details.delta.dy / rect.drawnH.clamp(120.0, 4096.0);
+                  setState(() {
+                    _cursorNx = (_cursorNx + dx * 1.35).clamp(0.0, 1.0);
+                    _cursorNy = (_cursorNy + dy * 1.35).clamp(0.0, 1.0);
+                  });
+                  final nowMs = DateTime.now().millisecondsSinceEpoch;
+                  if (nowMs - _lastMoveSentMs >= 18) {
+                    _lastMoveSentMs = nowMs;
+                    unawaited(
+                      _sess.sendMouse(op: 'move', nx: _cursorNx, ny: _cursorNy),
+                    );
+                  }
+                },
+                onTapUp: (details) {
+                  final nowMs = DateTime.now().millisecondsSinceEpoch;
+                  final isDouble =
+                      (nowMs - _lastTapAtMs <= 260) &&
+                      (details.localPosition - _lastTapLocalPos).distance <=
+                          18.0;
+                  _lastTapAtMs = isDouble ? 0 : nowMs;
+                  _lastTapLocalPos = details.localPosition;
+                  unawaited(
+                    _sess.sendMouse(
+                      op: isDouble ? 'dblclick' : 'click',
+                      nx: _cursorNx,
+                      ny: _cursorNy,
+                      button: 'left',
+                    ),
+                  );
+                },
+                onLongPress: () {
+                  HapticFeedback.mediumImpact();
+                  unawaited(
+                    _sess.sendMouse(
+                      op: 'click',
+                      nx: _cursorNx,
+                      ny: _cursorNy,
+                      button: 'right',
+                    ),
+                  );
+                },
+                child: remoteImage,
+              ),
+              Positioned(
+                left: cursorOffset.dx - 11,
+                top: cursorOffset.dy - 11,
+                child: IgnorePointer(
+                  child: Container(
+                    width: 22,
+                    height: 22,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: const Color(0x5514B8A6),
+                      border: Border.all(
+                        color: const Color(0xFF2DD4BF),
+                        width: 2,
                       ),
-                      child: const Center(
-                        child: Icon(
-                          Icons.navigation,
-                          size: 12,
-                          color: Colors.white,
-                        ),
+                    ),
+                    child: const Center(
+                      child: Icon(
+                        Icons.navigation,
+                        size: 12,
+                        color: Colors.white,
                       ),
                     ),
                   ),
                 ),
-                Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 10,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      _FloatingPadButton(
-                        label: '左键单击',
-                        onTap: () => unawaited(
-                          _sess.sendMouse(
-                            op: 'click',
-                            nx: _cursorNx,
-                            ny: _cursorNy,
-                            button: 'left',
-                          ),
+              ),
+              Positioned(
+                left: 8,
+                right: 8,
+                bottom: 10,
+                child: Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    _FloatingPadButton(
+                      label: '左键',
+                      onTap: () => unawaited(
+                        _sess.sendMouse(
+                          op: 'click',
+                          nx: _cursorNx,
+                          ny: _cursorNy,
+                          button: 'left',
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      _FloatingPadButton(
-                        label: '右键菜单',
-                        onTap: () => unawaited(
-                          _sess.sendMouse(
-                            op: 'click',
-                            nx: _cursorNx,
-                            ny: _cursorNy,
-                            button: 'right',
-                          ),
+                    ),
+                    _FloatingPadButton(
+                      label: '双击',
+                      onTap: () => unawaited(
+                        _sess.sendMouse(
+                          op: 'dblclick',
+                          nx: _cursorNx,
+                          ny: _cursorNy,
+                          button: 'left',
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      _FloatingPadButton(
-                        label: '上滚',
-                        onTap: () => unawaited(
-                          _sess.sendMouse(
-                            op: 'wheel',
-                            nx: _cursorNx,
-                            ny: _cursorNy,
-                            deltaY: -120,
-                          ),
+                    ),
+                    _FloatingPadButton(
+                      label: '右键',
+                      onTap: () => unawaited(
+                        _sess.sendMouse(
+                          op: 'click',
+                          nx: _cursorNx,
+                          ny: _cursorNy,
+                          button: 'right',
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      _FloatingPadButton(
-                        label: '下滚',
-                        onTap: () => unawaited(
-                          _sess.sendMouse(
-                            op: 'wheel',
-                            nx: _cursorNx,
-                            ny: _cursorNy,
-                            deltaY: 120,
-                          ),
+                    ),
+                    _FloatingPadButton(
+                      label: '上滚',
+                      onTap: () => unawaited(
+                        _sess.sendMouse(
+                          op: 'wheel',
+                          nx: _cursorNx,
+                          ny: _cursorNy,
+                          deltaY: -120,
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                    _FloatingPadButton(
+                      label: '下滚',
+                      onTap: () => unawaited(
+                        _sess.sendMouse(
+                          op: 'wheel',
+                          nx: _cursorNx,
+                          ny: _cursorNy,
+                          deltaY: 120,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           );
         }
 
-        // Direct touch mode (tap, double-tap, long-press right-click, drag/swipe)
+        // Direct touch mode (0ms single-tap latency, tight double-tap, long-press right-click, accurate drag/swipe)
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTapUp: (details) {
             final pt = _localToNormalized(details.localPosition, boxSize);
+            if (!pt.inside) return;
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            final isDouble =
+                (nowMs - _lastTapAtMs <= 260) &&
+                (details.localPosition - _lastTapLocalPos).distance <= 18.0;
+            _lastTapAtMs = isDouble ? 0 : nowMs;
+            _lastTapLocalPos = details.localPosition;
             unawaited(
               _sess.sendMouse(
-                op: 'click',
-                nx: pt.nx,
-                ny: pt.ny,
-                button: 'left',
-              ),
-            );
-          },
-          onDoubleTapDown: (details) {
-            final pt = _localToNormalized(details.localPosition, boxSize);
-            unawaited(
-              _sess.sendMouse(
-                op: 'dblclick',
+                op: isDouble ? 'dblclick' : 'click',
                 nx: pt.nx,
                 ny: pt.ny,
                 button: 'left',
@@ -534,8 +556,9 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
             );
           },
           onLongPressStart: (details) {
-            HapticFeedback.mediumImpact();
             final pt = _localToNormalized(details.localPosition, boxSize);
+            if (!pt.inside) return;
+            HapticFeedback.mediumImpact();
             unawaited(
               _sess.sendMouse(
                 op: 'click',
@@ -547,22 +570,46 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
           },
           onPanStart: (details) {
             final pt = _localToNormalized(details.localPosition, boxSize);
+            _lastPanNx = pt.nx;
+            _lastPanNy = pt.ny;
+            _lastMoveSentMs = DateTime.now().millisecondsSinceEpoch;
             unawaited(
               _sess.sendMouse(op: 'down', nx: pt.nx, ny: pt.ny, button: 'left'),
             );
           },
           onPanUpdate: (details) {
             final pt = _localToNormalized(details.localPosition, boxSize);
-            unawaited(
-              _sess.sendMouse(op: 'move', nx: pt.nx, ny: pt.ny, button: 'left'),
-            );
+            _lastPanNx = pt.nx;
+            _lastPanNy = pt.ny;
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            if (nowMs - _lastMoveSentMs >= 20) {
+              _lastMoveSentMs = nowMs;
+              unawaited(
+                _sess.sendMouse(
+                  op: 'move',
+                  nx: pt.nx,
+                  ny: pt.ny,
+                  button: 'left',
+                ),
+              );
+            }
           },
-          onPanEnd: (details) {
+          onPanEnd: (_) {
             unawaited(
               _sess.sendMouse(
                 op: 'up',
-                nx: _cursorNx,
-                ny: _cursorNy,
+                nx: _lastPanNx,
+                ny: _lastPanNy,
+                button: 'left',
+              ),
+            );
+          },
+          onPanCancel: () {
+            unawaited(
+              _sess.sendMouse(
+                op: 'up',
+                nx: _lastPanNx,
+                ny: _lastPanNy,
                 button: 'left',
               ),
             );
@@ -684,7 +731,10 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen> {
                     icon: Icons.zoom_in,
                     label: _zoomPanMode ? '双指缩放中' : '缩放浏览',
                     active: _zoomPanMode,
-                    onTap: () => setState(() => _zoomPanMode = !_zoomPanMode),
+                    onTap: () => setState(() {
+                      _zoomPanMode = !_zoomPanMode;
+                      if (_zoomPanMode) _trackpadMode = false;
+                    }),
                   ),
                   _BottomToolBtn(
                     icon: Icons.keyboard_alt_outlined,
@@ -838,122 +888,133 @@ class _RemoteFileManagerSheetState extends State<_RemoteFileManagerSheet> {
     }
     final localFiles = <File>[];
     await for (final entity in dir.list(followLinks: false)) {
-      if (entity is File) localFiles.add(entity);
+      if (entity is File) {
+        final name = entity.uri.pathSegments.where((s) => s.isNotEmpty).last;
+        if (!name.startsWith('.pulsedesk-up-')) {
+          localFiles.add(entity);
+        }
+      }
     }
     if (!mounted) return;
 
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) {
-        final nameCtrl = TextEditingController(text: 'mobile-note.txt');
-        final contentCtrl = TextEditingController();
-        return AlertDialog(
-          title: const Text('上传文件到远端目录'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (localFiles.isNotEmpty) ...[
+    final nameCtrl = TextEditingController(text: 'mobile-note.txt');
+    final contentCtrl = TextEditingController();
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) {
+          return AlertDialog(
+            title: const Text('上传文件到远端目录'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (localFiles.isNotEmpty) ...[
+                    const Text(
+                      '从本机文件收发箱选择上传：',
+                      style: TextStyle(fontSize: 13, color: Colors.white70),
+                    ),
+                    const SizedBox(height: 8),
+                    for (final f in localFiles.take(8))
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.insert_drive_file_outlined),
+                        title: Text(
+                          f.uri.pathSegments.where((s) => s.isNotEmpty).last,
+                        ),
+                        trailing: const Text('上传'),
+                        onTap: () async {
+                          Navigator.of(ctx).pop();
+                          final name = f.uri.pathSegments
+                              .where((s) => s.isNotEmpty)
+                              .last;
+                          setState(() => _status = '正在加密上传 $name ...');
+                          try {
+                            final bytes = await f.readAsBytes();
+                            await widget.session.uploadFileBytes(
+                              remoteDir: _currentPath,
+                              fileName: name,
+                              bytes: bytes,
+                            );
+                            await _loadPath(_currentPath);
+                            if (mounted) {
+                              setState(
+                                () => _status = '已上传 $name (SHA-256 校验通过)',
+                              );
+                            }
+                          } catch (e) {
+                            if (mounted) setState(() => _status = '上传失败: $e');
+                          }
+                        },
+                      ),
+                    const Divider(),
+                  ],
                   const Text(
-                    '从本机文件收发箱选择上传：',
+                    '或新建文本文件直接上传：',
                     style: TextStyle(fontSize: 13, color: Colors.white70),
                   ),
                   const SizedBox(height: 8),
-                  for (final f in localFiles.take(8))
-                    ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.insert_drive_file_outlined),
-                      title: Text(
-                        f.uri.pathSegments.where((s) => s.isNotEmpty).last,
-                      ),
-                      trailing: const Text('上传'),
-                      onTap: () async {
-                        Navigator.of(ctx).pop();
-                        final name = f.uri.pathSegments
-                            .where((s) => s.isNotEmpty)
-                            .last;
-                        setState(() => _status = '正在加密上传 $name ...');
-                        try {
-                          final bytes = await f.readAsBytes();
-                          await widget.session.uploadFileBytes(
-                            remoteDir: _currentPath,
-                            fileName: name,
-                            bytes: bytes,
-                          );
-                          await _loadPath(_currentPath);
-                          if (mounted) {
-                            setState(
-                              () => _status = '已上传 $name (SHA-256 校验通过)',
-                            );
-                          }
-                        } catch (e) {
-                          if (mounted) setState(() => _status = '上传失败: $e');
-                        }
-                      },
+                  TextField(
+                    controller: nameCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '文件名',
+                      isDense: true,
                     ),
-                  const Divider(),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: contentCtrl,
+                    maxLines: 3,
+                    decoration: const InputDecoration(
+                      labelText: '文件内容',
+                      isDense: true,
+                    ),
+                  ),
                 ],
-                const Text(
-                  '或新建文本文件直接上传：',
-                  style: TextStyle(fontSize: 13, color: Colors.white70),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '文件名',
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: contentCtrl,
-                  maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: '文件内容',
-                    isDense: true,
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                final fn = nameCtrl.text.trim().isEmpty
-                    ? 'note.txt'
-                    : nameCtrl.text.trim();
-                final bytes = Uint8List.fromList(
-                  utf8.encode(contentCtrl.text),
-                );
-                Navigator.of(ctx).pop();
-                setState(() => _status = '正在加密上传 $fn ...');
-                try {
-                  await widget.session.uploadFileBytes(
-                    remoteDir: _currentPath,
-                    fileName: fn,
-                    bytes: bytes,
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () async {
+                  final rawFn = nameCtrl.text.trim();
+                  final fn = rawFn.isEmpty
+                      ? 'note.txt'
+                      : rawFn.replaceAll(RegExp(r'[\\/]+'), '_');
+                  final bytes = Uint8List.fromList(
+                    utf8.encode(contentCtrl.text),
                   );
-                  await _loadPath(_currentPath);
-                  if (mounted) {
-                    setState(() => _status = '已上传 $fn (SHA-256 校验通过)');
+                  Navigator.of(ctx).pop();
+                  setState(() => _status = '正在加密上传 $fn ...');
+                  try {
+                    await widget.session.uploadFileBytes(
+                      remoteDir: _currentPath,
+                      fileName: fn,
+                      bytes: bytes,
+                    );
+                    await _loadPath(_currentPath);
+                    if (mounted) {
+                      setState(() => _status = '已上传 $fn (SHA-256 校验通过)');
+                    }
+                  } catch (e) {
+                    if (mounted) setState(() => _status = '上传失败: $e');
                   }
-                } catch (e) {
-                  if (mounted) setState(() => _status = '上传失败: $e');
-                }
-              },
-              child: const Text('加密上传'),
-            ),
-          ],
-        );
-      },
-    );
+                },
+                child: const Text('加密上传'),
+              ),
+            ],
+          );
+        },
+      );
+    } finally {
+      nameCtrl.dispose();
+      contentCtrl.dispose();
+    }
   }
 
   @override

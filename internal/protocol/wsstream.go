@@ -127,17 +127,21 @@ func ResolveHTTPEndpoint(rawAddr, targetPath string) (string, error) {
 // UpgradeWebSocketStream upgrades an incoming HTTP request to a server-side RFC 6455 net.Conn.
 func UpgradeWebSocketStream(w http.ResponseWriter, r *http.Request, overrideRemoteAddr string) (net.Conn, error) {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return nil, errors.New("missing Upgrade: websocket")
 	}
 	if !strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
+		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return nil, errors.New("missing Connection: Upgrade")
 	}
 	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
 	if key == "" {
+		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
 		return nil, errors.New("missing Sec-WebSocket-Key")
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
+		http.Error(w, "websocket hijacking unsupported", http.StatusInternalServerError)
 		return nil, errors.New("response writer does not support hijacking")
 	}
 	conn, brw, err := hj.Hijack()
@@ -337,7 +341,11 @@ func (w *wsStreamConn) readNextDataMessageLocked() ([]byte, error) {
 			if fin {
 				out := make([]byte, len(w.fragBuf))
 				copy(out, w.fragBuf)
-				w.fragBuf = w.fragBuf[:0]
+				if cap(w.fragBuf) > 256*1024 {
+					w.fragBuf = nil
+				} else {
+					w.fragBuf = w.fragBuf[:0]
+				}
 				return out, nil
 			}
 		default:

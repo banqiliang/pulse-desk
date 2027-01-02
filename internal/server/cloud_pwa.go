@@ -1,11 +1,14 @@
 package server
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
-	"io"
+	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +31,11 @@ var pwaIcon192 []byte
 
 //go:embed pwa/icon-512.png
 var pwaIcon512 []byte
+
+const (
+	maxGlobalBridges = 1024
+	maxPerIPBridges  = 16
+)
 
 func setPWASecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -58,7 +66,15 @@ func (cs *CloudServer) handlePWASW(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Service-Worker-Allowed", "/")
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	_, _ = w.Write(pwaServiceWorkerJS)
+
+	h := sha256.New()
+	h.Write([]byte(cs.cfg.Version))
+	h.Write(pwaIndexHTML)
+	h.Write(pwaAppJS)
+	digest := hex.EncodeToString(h.Sum(nil))[:10]
+	cacheName := fmt.Sprintf("pulsedesk-pwa-%s-%s", cs.cfg.Version, digest)
+	rendered := strings.Replace(string(pwaServiceWorkerJS), "__PULSEDESK_CACHE_NAME__", cacheName, 1)
+	_, _ = w.Write([]byte(rendered))
 }
 
 func (cs *CloudServer) handlePWAIcon192(w http.ResponseWriter, r *http.Request) {
@@ -111,17 +127,60 @@ func (cs *CloudServer) handlePWAConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (cs *CloudServer) servePinnedTCPBridge(w http.ResponseWriter, r *http.Request, targetTCPAddr string) {
+func isSameHostOrigin(r *http.Request) bool {
+	orig := strings.TrimSpace(r.Header.Get("Origin"))
+	if orig == "" {
+		return true
+	}
+	u, err := url.Parse(orig)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
+}
+
+func (cs *CloudServer) acquireBridgeSlot(ip string) bool {
+	cs.bridgeMu.Lock()
+	defer cs.bridgeMu.Unlock()
+	if cs.bridgeTotal.Load() >= maxGlobalBridges || cs.bridgeByIP[ip] >= maxPerIPBridges {
+		return false
+	}
+	cs.bridgeByIP[ip]++
+	cs.bridgeTotal.Add(1)
+	return true
+}
+
+func (cs *CloudServer) releaseBridgeSlot(ip string) {
+	cs.bridgeMu.Lock()
+	defer cs.bridgeMu.Unlock()
+	if cur := cs.bridgeByIP[ip]; cur <= 1 {
+		delete(cs.bridgeByIP, ip)
+	} else {
+		cs.bridgeByIP[ip] = cur - 1
+	}
+	cs.bridgeTotal.Add(-1)
+}
+
+func (cs *CloudServer) servePinnedTCPBridge(w http.ResponseWriter, r *http.Request, targetTCPAddr string, isRelay bool) {
 	target := strings.TrimSpace(targetTCPAddr)
 	if target == "" {
 		http.Error(w, "bridge not configured", http.StatusNotFound)
 		return
 	}
+	if !isSameHostOrigin(r) {
+		http.Error(w, "forbidden cross-origin websocket bridge", http.StatusForbidden)
+		return
+	}
 	clientIP, clientPort := extractClientEndpoint(r)
+	if !cs.acquireBridgeSlot(clientIP) {
+		http.Error(w, "too many concurrent bridge connections", http.StatusTooManyRequests)
+		return
+	}
+	defer cs.releaseBridgeSlot(clientIP)
+
 	override := net.JoinHostPort(clientIP, strconv.Itoa(clientPort))
 	wsConn, err := protocol.UpgradeWebSocketStream(w, r, override)
 	if err != nil {
-		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return
 	}
 	defer wsConn.Close()
@@ -131,26 +190,64 @@ func (cs *CloudServer) servePinnedTCPBridge(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer upConn.Close()
+	if tc, ok := upConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+
+	readIdle := 120 * time.Second
+	if isRelay {
+		readIdle = 180 * time.Second
+	}
+	var sessTB *tokenBucket
+	if isRelay {
+		sessTB = newTokenBucket(cs.cfg.LimitMbps)
+	}
+
+	pipeSide := func(dst, src net.Conn) {
+		buf := make([]byte, 32*1024)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(readIdle))
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				if sessTB != nil {
+					sessTB.Wait(n)
+					cs.hbbr.globalTB.Wait(n)
+				}
+				_ = dst.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					return
+				}
+				if isRelay {
+					cs.hbbr.RelayedBytes.Add(int64(n))
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upConn, wsConn)
+		pipeSide(upConn, wsConn)
 		_ = upConn.Close()
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(wsConn, upConn)
+		pipeSide(wsConn, upConn)
 		_ = wsConn.Close()
 	}()
 	wg.Wait()
 }
 
 func (cs *CloudServer) handleWSCNHBBS(w http.ResponseWriter, r *http.Request) {
-	cs.servePinnedTCPBridge(w, r, cs.cfg.CNBridgeHBBS)
+	cs.servePinnedTCPBridge(w, r, cs.cfg.CNBridgeHBBS, false)
 }
 
 func (cs *CloudServer) handleWSCNHBBR(w http.ResponseWriter, r *http.Request) {
-	cs.servePinnedTCPBridge(w, r, cs.cfg.CNBridgeHBBR)
+	cs.servePinnedTCPBridge(w, r, cs.cfg.CNBridgeHBBR, true)
 }

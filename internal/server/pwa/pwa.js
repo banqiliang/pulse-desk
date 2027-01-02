@@ -8,6 +8,8 @@
   const FLAG_KEYFRAME = 0x01;
   const MAX_SIG_FRAME = 64 * 1024;
   const MAX_SESS_FRAME = 8 * 1024 * 1024;
+  const MAX_FILE_BYTES = 50 * 1024 * 1024;
+  const MAX_TERM_CHARS = 65536;
   const PASS_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
   const $ = (id) => document.getElementById(id);
@@ -110,6 +112,37 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
   }
 
+  function triggerBlobDownload(bytes, filename) {
+    const blob = new Blob([bytes]);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "download.bin";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  async function checkWebCryptoSupport() {
+    if (!window.isSecureContext || !window.crypto?.subtle) {
+      return {
+        ok: false,
+        reason: "当前页面非 HTTPS 安全上下文或浏览器不支持 WebCrypto 加密引擎，请通过 HTTPS 或 localhost 访问。",
+      };
+    }
+    try {
+      await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+      await crypto.subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
+      return { ok: true, reason: "" };
+    } catch (_) {
+      return {
+        ok: false,
+        reason: "当前浏览器版本尚未支持 WebCrypto Ed25519/X25519 算法，请使用 iOS 17+ Safari 或最新版 Chrome / Edge。",
+      };
+    }
+  }
+
   // ==================== WEBSOCKET BYTE STREAM ====================
   class WSByteStream {
     constructor(ws) {
@@ -146,16 +179,27 @@
         const ws = new WebSocket(url);
         ws.binaryType = "arraybuffer";
         const stream = new WSByteStream(ws);
+        let settled = false;
         const timer = setTimeout(() => {
-          try { ws.close(); } catch (_) {}
+          if (settled) return;
+          settled = true;
+          stream.close();
           reject(new Error("连接服务器超时"));
         }, timeoutMs);
         ws.addEventListener("open", () => {
+          if (settled) {
+            stream.close();
+            return;
+          }
+          settled = true;
           clearTimeout(timer);
           resolve(stream);
         }, { once: true });
         ws.addEventListener("error", () => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
+          stream.close();
           reject(new Error("无法连接到服务器 " + url));
         }, { once: true });
       });
@@ -233,13 +277,20 @@
       const lenBuf = await this.readExact(4, timeoutMs);
       const total = new DataView(lenBuf.buffer, lenBuf.byteOffset, 4).getUint32(0, false);
       if (total < 1 || total > maxSize + 1) {
+        this.close();
         throw new Error(`非法帧长度: ${total}`);
       }
-      const body = await this.readExact(total, timeoutMs > 0 ? timeoutMs : 20000);
-      return { msgType: body[0], payload: body.subarray(1) };
+      try {
+        const body = await this.readExact(total, timeoutMs > 0 ? timeoutMs : 30000);
+        return { msgType: body[0], payload: body.subarray(1) };
+      } catch (err) {
+        this.close();
+        throw err;
+      }
     }
 
     close() {
+      if (this.closed) return;
       this.closed = true;
       try { this.ws.close(); } catch (_) {}
       this._drain();
@@ -337,7 +388,7 @@
     }
 
     writeFrame(msgType, payloadBytes) {
-      this.writeChain = this.writeChain.then(async () => {
+      const next = this.writeChain.then(async () => {
         const seq = this.sendSeq++;
         const { nonce, aad } = this._seqParams(seq);
         const plain = new Uint8Array(1 + payloadBytes.length);
@@ -351,7 +402,8 @@
         hdr.set(ct, 4);
         this.stream.writeRaw(hdr);
       });
-      return this.writeChain;
+      this.writeChain = next.catch(() => {});
+      return next;
     }
 
     writeJSON(obj) {
@@ -362,16 +414,22 @@
       const lenBuf = await this.stream.readExact(4, timeoutMs);
       const ctLen = new DataView(lenBuf.buffer, lenBuf.byteOffset, 4).getUint32(0, false);
       if (ctLen < 17 || ctLen > maxSize + 17) {
+        this.close();
         throw new Error(`加密帧长度异常: ${ctLen}`);
       }
-      const ct = await this.stream.readExact(ctLen, timeoutMs > 0 ? timeoutMs : 25000);
-      const seq = this.recvSeq++;
-      const { nonce, aad } = this._seqParams(seq);
-      const plain = new Uint8Array(
-        await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 }, this.recvKey, ct)
-      );
-      if (plain.length < 1) throw new Error("空解密帧");
-      return { msgType: plain[0], payload: plain.subarray(1) };
+      try {
+        const ct = await this.stream.readExact(ctLen, timeoutMs > 0 ? timeoutMs : 60000);
+        const seq = this.recvSeq++;
+        const { nonce, aad } = this._seqParams(seq);
+        const plain = new Uint8Array(
+          await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 }, this.recvKey, ct)
+        );
+        if (plain.length < 1) throw new Error("空解密帧");
+        return { msgType: plain[0], payload: plain.subarray(1) };
+      } catch (err) {
+        this.close();
+        throw err;
+      }
     }
 
     close() {
@@ -486,16 +544,21 @@
 
   async function dialRelayWS(wsURL, serverKey, sessionUuid) {
     const stream = await WSByteStream.connect(wsURL, 8000);
-    stream.writeJSON({
-      serverKey: String(serverKey || "").trim(),
-      sessionUuid,
-    });
-    const ack = await stream.readExact(1, 12000);
-    if (ack[0] !== 0x01) {
+    try {
+      stream.writeJSON({
+        serverKey: String(serverKey || "").trim(),
+        sessionUuid,
+      });
+      const ack = await stream.readExact(1, 12000);
+      if (ack[0] !== 0x01) {
+        stream.close();
+        throw new Error("中继配对被拒绝");
+      }
+      return stream;
+    } catch (err) {
       stream.close();
-      throw new Error("中继配对被拒绝");
+      throw err;
     }
-    return stream;
   }
 
   // ==================== IDENTITY & RENDEZVOUS ====================
@@ -538,140 +601,198 @@
       this.signedCert = null;
       this.pendingOnline = null;
       this.pendingConn = null;
-      this.stopped = false;
+      this.onlineChain = Promise.resolve();
+      this.connChain = Promise.resolve();
+      this.stopped = true;
+      this.running = false;
       this.hbTimer = null;
     }
 
     start() {
+      if (!this.stopped && this.running) return;
       this.stopped = false;
-      this._loop();
+      if (!this.running) {
+        this._loop();
+      }
+    }
+
+    _failPending(reason) {
+      if (this.pendingOnline) {
+        const fn = this.pendingOnline;
+        this.pendingOnline = null;
+        fn({ online: [] });
+      }
+      if (this.pendingConn) {
+        const fn = this.pendingConn;
+        this.pendingConn = null;
+        fn({ ok: false, error: reason || "信令连接已断开" });
+      }
     }
 
     stop() {
       this.stopped = true;
+      this.connected = false;
       clearInterval(this.hbTimer);
-      if (this.stream) this.stream.close();
+      this._failPending("信令节点已停用");
+      if (this.stream) {
+        this.stream.close();
+        this.stream = null;
+      }
+      this.onStatus?.(false, "");
     }
 
     async _loop() {
-      while (!this.stopped) {
-        try {
-          const stream = await WSByteStream.connect(this.hbbsURL, 8000);
-          this.stream = stream;
-          stream.writeJSON({
-            type: "peer.subscribe",
-            payload: {
-              id: this.identity.id,
-              uuid: this.identity.uuid,
-              pubKeyB64: this.identity.pubB64,
-              serverKey: this.serverKey,
-              directPort: 0,
-              lanAddrs: [],
-            },
-          });
+      this.running = true;
+      try {
+        while (!this.stopped) {
+          let stream = null;
+          let wasConnected = false;
+          try {
+            stream = await WSByteStream.connect(this.hbbsURL, 8000);
+            if (this.stopped) {
+              stream.close();
+              break;
+            }
+            this.stream = stream;
+            stream.writeJSON({
+              type: "peer.subscribe",
+              payload: {
+                id: this.identity.id,
+                uuid: this.identity.uuid,
+                pubKeyB64: this.identity.pubB64,
+                serverKey: this.serverKey,
+                directPort: 0,
+                lanAddrs: [],
+              },
+            });
 
-          clearInterval(this.hbTimer);
-          this.hbTimer = setInterval(() => {
-            try { stream.writeJSON({ type: "peer.heartbeat", payload: {} }); } catch (_) {}
-          }, 15000);
+            clearInterval(this.hbTimer);
+            this.hbTimer = setInterval(() => {
+              try { stream.writeJSON({ type: "peer.heartbeat", payload: {} }); } catch (_) {}
+            }, 15000);
 
-          while (!this.stopped) {
-            const f = await stream.readFrame(MAX_SIG_FRAME, 50000);
-            if (f.msgType !== MSG_JSON) break;
-            const env = JSON.parse(dec.decode(f.payload));
-            const p = env.payload || {};
-            if (env.type === "peer.subscribe.res") {
-              if (p.ok) {
-                this.connected = true;
-                this.signedCert = p.signedCert ? b64ToU8(p.signedCert) : null;
-                this.onStatus?.(true, "");
-              } else {
-                this.connected = false;
-                this.onStatus?.(false, p.error || "注册被拒绝");
-                break;
+            while (!this.stopped) {
+              const f = await stream.readFrame(MAX_SIG_FRAME, 50000);
+              if (f.msgType !== MSG_JSON) break;
+              const env = JSON.parse(dec.decode(f.payload));
+              const p = env.payload || {};
+              if (env.type === "peer.subscribe.res") {
+                if (p.ok) {
+                  this.connected = true;
+                  wasConnected = true;
+                  this.signedCert = p.signedCert ? b64ToU8(p.signedCert) : null;
+                  this.onStatus?.(true, "");
+                } else {
+                  this.connected = false;
+                  this.onStatus?.(false, p.error || "注册被拒绝");
+                  break;
+                }
+              } else if (env.type === "online.query.res" && this.pendingOnline) {
+                const fn = this.pendingOnline;
+                this.pendingOnline = null;
+                fn(p);
+              } else if (env.type === "connect.res" && this.pendingConn) {
+                const fn = this.pendingConn;
+                this.pendingConn = null;
+                fn(p);
+              } else if (env.type === "incoming.session" && p.sessionUuid) {
+                this.onIncoming?.(p, this);
               }
-            } else if (env.type === "online.query.res" && this.pendingOnline) {
-              const fn = this.pendingOnline;
-              this.pendingOnline = null;
-              fn(p);
-            } else if (env.type === "connect.res" && this.pendingConn) {
-              const fn = this.pendingConn;
-              this.pendingConn = null;
-              fn(p);
-            } else if (env.type === "incoming.session" && p.sessionUuid) {
-              this.onIncoming?.(p, this);
+            }
+          } catch (err) {
+            this.connected = false;
+            this.onStatus?.(false, String(err.message || err));
+          } finally {
+            clearInterval(this.hbTimer);
+            const stillUp = this.connected;
+            this.connected = false;
+            this._failPending("信令连接已断开");
+            if (stream) stream.close();
+            if (this.stream === stream) this.stream = null;
+            if (wasConnected && stillUp) {
+              this.onStatus?.(false, "信令连接已断开");
             }
           }
-        } catch (err) {
-          this.connected = false;
-          this.onStatus?.(false, String(err.message || err));
-        } finally {
-          clearInterval(this.hbTimer);
-          this.connected = false;
+          if (!this.stopped) {
+            await new Promise((r) => setTimeout(r, 3000));
+          }
         }
-        if (!this.stopped) {
-          await new Promise((r) => setTimeout(r, 3000));
-        }
+      } finally {
+        this.running = false;
       }
     }
 
     queryOnline(ids) {
-      if (!this.connected || !this.stream || !ids.length) return Promise.resolve([]);
-      return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          this.pendingOnline = null;
-          resolve([]);
-        }, 4000);
-        this.pendingOnline = (p) => {
-          clearTimeout(timer);
-          resolve(Array.isArray(p.online) ? p.online : []);
-        };
-        try {
-          this.stream.writeJSON({
-            type: "online.query",
-            payload: { ids, serverKey: this.serverKey },
-          });
-        } catch (_) {
-          clearTimeout(timer);
-          resolve([]);
-        }
-      });
+      const run = () => {
+        if (!this.connected || !this.stream || !ids.length) return Promise.resolve([]);
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            if (this.pendingOnline === done) this.pendingOnline = null;
+            resolve([]);
+          }, 4000);
+          const done = (p) => {
+            clearTimeout(timer);
+            resolve(Array.isArray(p.online) ? p.online : []);
+          };
+          this.pendingOnline = done;
+          try {
+            this.stream.writeJSON({
+              type: "online.query",
+              payload: { ids, serverKey: this.serverKey },
+            });
+          } catch (_) {
+            clearTimeout(timer);
+            if (this.pendingOnline === done) this.pendingOnline = null;
+            resolve([]);
+          }
+        });
+      };
+      const next = this.onlineChain.then(run, run);
+      this.onlineChain = next.catch(() => {});
+      return next;
     }
 
     requestConnect(targetId) {
-      if (!this.connected || !this.stream) {
-        return Promise.reject(new Error("信令节点未连接"));
-      }
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.pendingConn = null;
-          reject(new Error("信令请求超时"));
-        }, 6500);
-        this.pendingConn = (p) => {
-          clearTimeout(timer);
-          if (!p.ok) {
-            const err = new Error(p.error || "未找到该识别码");
-            err.code = p.code || "";
-            reject(err);
-          } else {
-            resolve(p);
-          }
-        };
-        try {
-          this.stream.writeJSON({
-            type: "connect.request",
-            payload: {
-              targetId: normalizeID(targetId),
-              serverKey: this.serverKey,
-              requesterNatType: "wss",
-              forceRelay: true,
-            },
-          });
-        } catch (e) {
-          clearTimeout(timer);
-          reject(e);
+      const run = () => {
+        if (!this.connected || !this.stream) {
+          return Promise.reject(new Error("信令节点未连接"));
         }
-      });
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            if (this.pendingConn === done) this.pendingConn = null;
+            reject(new Error("信令请求超时"));
+          }, 6500);
+          const done = (p) => {
+            clearTimeout(timer);
+            if (!p.ok) {
+              const err = new Error(p.error || "未找到该识别码");
+              err.code = p.code || "";
+              reject(err);
+            } else {
+              resolve(p);
+            }
+          };
+          this.pendingConn = done;
+          try {
+            this.stream.writeJSON({
+              type: "connect.request",
+              payload: {
+                targetId: normalizeID(targetId),
+                serverKey: this.serverKey,
+                requesterNatType: "wss",
+                forceRelay: true,
+              },
+            });
+          } catch (e) {
+            clearTimeout(timer);
+            if (this.pendingConn === done) this.pendingConn = null;
+            reject(e);
+          }
+        });
+      };
+      const next = this.connChain.then(run, run);
+      this.connChain = next.catch(() => {});
+      return next;
     }
   }
 
@@ -684,12 +805,13 @@
     tempPass: generatePass6(),
     pwaConfig: { cnAvailable: false, cnKey: "" },
     geo: null,
+    routeMode: "auto", // "auto" | "global" | "cn"
     globalRC: null,
     cnRC: null,
     favorites: [],
     onlineMap: {},
     // Controller active session
-    ctrl: null, // { econn, targetId, mode, viaNode, hostInfo, fsPath, fsEntries, downloads, uploadWaiters }
+    ctrl: null,
     touchMode: "direct", // "direct" | "trackpad"
     cursorNX: 0.5,
     cursorNY: 0.5,
@@ -703,6 +825,7 @@
     lastFpsTick: Date.now(),
     // Web Host active state
     hostSessions: new Set(),
+    hostFails: new Map(),
     displayStream: null,
     displayVideo: null,
     hostShareCanvas: document.createElement("canvas"),
@@ -722,17 +845,43 @@
     try { localStorage.setItem("pulsedesk_pwa_favs", JSON.stringify(app.favorites)); } catch (_) {}
   }
 
+  function loadRouteMode() {
+    try {
+      const saved = localStorage.getItem("pulsedesk_pwa_route_mode");
+      if (saved === "auto" || saved === "global" || saved === "cn") {
+        app.routeMode = saved;
+      }
+    } catch (_) {}
+  }
+
+  function saveRouteMode(mode) {
+    app.routeMode = mode;
+    try { localStorage.setItem("pulsedesk_pwa_route_mode", mode); } catch (_) {}
+  }
+
   // ==================== NAVIGATION & INSTALL ====================
   const navBtns = Array.from(document.querySelectorAll(".nav-btn"));
-  function switchTab(btnId) {
+  function switchTab(btnId, moveFocus = false) {
     for (const b of navBtns) {
       const sel = b.id === btnId;
       b.setAttribute("aria-selected", sel ? "true" : "false");
+      b.tabIndex = sel ? 0 : -1;
+      if (sel && moveFocus) b.focus();
       const panel = $(b.getAttribute("aria-controls"));
       if (panel) panel.classList.toggle("hidden", !sel);
     }
   }
-  navBtns.forEach((b) => b.addEventListener("click", () => switchTab(b.id)));
+  navBtns.forEach((b, idx) => {
+    b.tabIndex = idx === 0 ? 0 : -1;
+    b.addEventListener("click", () => switchTab(b.id));
+    b.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : navBtns.length - 1)) % navBtns.length;
+        switchTab(navBtns[nextIdx].id, true);
+      }
+    });
+  });
 
   let deferredInstallPrompt = null;
   window.addEventListener("beforeinstallprompt", (e) => {
@@ -755,6 +904,22 @@
       b.textContent = isStandalone ? "已安装全屏模式" : "浏览器模式";
       b.className = isStandalone ? "badge badge-ok" : "badge";
     }
+  }
+
+  function formatGeoSummary(geo) {
+    if (!geo || !geo.observedIp) return "跨区路由探测完成";
+    const ip = String(geo.observedIp);
+    const country = String(geo.country || "");
+    if (
+      country === "PRIVATE" ||
+      ip.startsWith("169.254.") ||
+      ip.startsWith("127.") ||
+      ip.startsWith("10.") ||
+      ip.startsWith("192.168.")
+    ) {
+      return "网络来源: 云网关内网直连";
+    }
+    return `出口 IP: ${ip}${country ? ` (${country})` : ""}`;
   }
 
   function updateNodeBadges() {
@@ -783,10 +948,48 @@
 
     const info = $("pwa-route-info");
     if (info) {
-      const geoTxt = app.geo ? `探测 IP: ${app.geo.observedIp} (${app.geo.country})` : "探测完成";
-      info.textContent = `${geoTxt} · 海外 Google WSS: ${gOK ? "已就绪" : "连接中"} · 大陆 VPS 跨区加密桥: ${app.pwaConfig.cnAvailable ? (cOK ? "已就绪" : "连接中") : "未启用"}`;
+      const geoTxt = formatGeoSummary(app.geo);
+      const gTxt = app.routeMode === "cn" ? "已按策略停用" : (gOK ? "已就绪" : "连接中");
+      const cTxt = !app.pwaConfig.cnAvailable
+        ? "未配置"
+        : (app.routeMode === "global" ? "已按策略停用" : (cOK ? "已就绪" : "连接中"));
+      info.textContent = `${geoTxt} · 海外 Google WSS: ${gTxt} · 大陆 VPS 跨区加密桥: ${cTxt}`;
     }
   }
+
+  function applyRouteMode(mode, notify = false) {
+    let targetMode = mode;
+    if (targetMode === "cn" && !app.pwaConfig.cnAvailable) {
+      if (notify) toast("当前服务端未配置大陆桥接节点，已自动切回智能双区互通");
+      targetMode = "auto";
+    }
+    saveRouteMode(targetMode);
+    document.querySelectorAll('input[name="pwa-route-mode"]').forEach((r) => {
+      r.checked = r.value === targetMode;
+    });
+
+    if (targetMode === "auto") {
+      app.globalRC?.start();
+      if (app.pwaConfig.cnAvailable) app.cnRC?.start();
+    } else if (targetMode === "global") {
+      app.globalRC?.start();
+      app.cnRC?.stop();
+    } else if (targetMode === "cn") {
+      app.cnRC?.start();
+      app.globalRC?.stop();
+    }
+    updateNodeBadges();
+    if (notify) {
+      const label = targetMode === "auto" ? "智能双区互通" : (targetMode === "global" ? "仅海外 Google 节点" : "仅大陆 VPS 加密桥");
+      toast(`节点策略已切换为：${label}`);
+    }
+  }
+
+  document.querySelectorAll('input[name="pwa-route-mode"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      if (radio.checked) applyRouteMode(radio.value, true);
+    });
+  });
 
   // ==================== FAVORITES ====================
   function renderFavorites() {
@@ -845,8 +1048,8 @@
     if (!app.favorites.length) return;
     const ids = app.favorites.map((f) => f.id);
     const [gRes, cRes] = await Promise.all([
-      app.globalRC ? app.globalRC.queryOnline(ids) : Promise.resolve([]),
-      app.cnRC ? app.cnRC.queryOnline(ids) : Promise.resolve([]),
+      app.globalRC?.connected ? app.globalRC.queryOnline(ids) : Promise.resolve([]),
+      app.cnRC?.connected ? app.cnRC.queryOnline(ids) : Promise.resolve([]),
     ]);
     ids.forEach((id, i) => {
       app.onlineMap[id] = Boolean(gRes[i] || cRes[i]);
@@ -893,6 +1096,86 @@
     }
   }
 
+  function renderHostInbox() {
+    const ul = $("pwa-host-inbox-list");
+    const badge = $("pwa-inbox-count");
+    if (!ul) return;
+    if (badge) badge.textContent = `${app.virtualFiles.size} 个文件`;
+    ul.textContent = "";
+    if (app.virtualFiles.size === 0) {
+      const li = document.createElement("li");
+      li.className = "meta-note";
+      li.textContent = "收发箱为空。可添加本地文件供远端下载，或由远端上传文件至此。";
+      ul.appendChild(li);
+      return;
+    }
+    for (const [name, data] of app.virtualFiles.entries()) {
+      const li = document.createElement("li");
+      li.className = "fav-item";
+      const left = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = name;
+      const sub = document.createElement("span");
+      sub.className = "meta-note";
+      sub.style.marginLeft = "8px";
+      sub.textContent = formatBytes(data.length);
+      left.append(title, sub);
+
+      const acts = document.createElement("div");
+      acts.style.display = "flex";
+      acts.style.gap = "6px";
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "btn-sm btn-primary";
+      dlBtn.textContent = "保存";
+      dlBtn.addEventListener("click", () => {
+        triggerBlobDownload(data, name);
+        toast(`已保存 ${name}`);
+      });
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-sm";
+      delBtn.textContent = "移除";
+      delBtn.addEventListener("click", () => {
+        app.virtualFiles.delete(name);
+        renderHostInbox();
+      });
+      acts.append(dlBtn, delBtn);
+      li.append(left, acts);
+      ul.appendChild(li);
+    }
+  }
+
+  $("pwa-host-add-file")?.addEventListener("change", async (e) => {
+    const files = e.target.files;
+    if (!files?.length) return;
+    for (const file of files) {
+      if (file.size > MAX_FILE_BYTES) {
+        toast(`文件 ${file.name} 超过 50 MB 上限`);
+        continue;
+      }
+      const safeName = String(file.name || "file.bin").replace(/[\\/]/g, "_");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      app.virtualFiles.set(safeName, bytes);
+    }
+    e.target.value = "";
+    renderHostInbox();
+    toast("已放入本机共享收发箱");
+  });
+
+  function updateHostShareHint() {
+    const hint = $("host-share-hint");
+    const shareBtn = $("btn-share-screen");
+    if (!hint) return;
+    const canCapture = Boolean(navigator.mediaDevices?.getDisplayMedia);
+    if (!canCapture) {
+      if (shareBtn) shareBtn.textContent = "屏幕共享 (当前移动浏览器受系统限制)";
+      hint.textContent = "提示：手机浏览器默认共享安全状态画板与加密文件收发箱；如需手机后台屏幕共享与全局触控被控，请安装 Android 原生客户端。";
+    } else {
+      hint.textContent = "未开启系统屏幕捕获时，默认共享安全状态画板与内存文件收发箱（支持双向互传文件）。";
+    }
+  }
+
   $("btn-copy-my-id").addEventListener("click", async () => {
     const id = app.identity?.id || "";
     try { await navigator.clipboard.writeText(id); toast("已复制本机识别码"); } catch (_) { toast(id); }
@@ -917,7 +1200,7 @@
 
   $("btn-share-screen").addEventListener("click", async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      toast("当前系统浏览器不支持全局屏幕录制，将保持共享安全画板与文件收发箱");
+      toast("当前手机系统浏览器不支持网页全局录屏，已保持加密文件收发箱与状态画板共享");
       return;
     }
     try {
@@ -946,7 +1229,7 @@
     app.displayVideo = null;
     $("btn-share-screen").classList.remove("hidden");
     $("btn-stop-screen").classList.add("hidden");
-    $("host-share-hint").textContent = "已停止实时屏幕捕获，恢复安全画板与文件收发箱模式。";
+    updateHostShareHint();
   }
   $("btn-stop-screen").addEventListener("click", stopScreenShare);
 
@@ -983,7 +1266,36 @@
     return { bytes: new Uint8Array(await blob.arrayBuffer()), w: c.width, h: c.height };
   }
 
+  function isHostPeerLocked(peerIp) {
+    const key = String(peerIp || "remote");
+    const rec = app.hostFails.get(key);
+    if (!rec) return false;
+    if (rec.until > Date.now()) return true;
+    if (Date.now() - rec.lastAt > 300000) app.hostFails.delete(key);
+    return false;
+  }
+
+  function recordHostAuthFail(peerIp) {
+    const key = String(peerIp || "remote");
+    const now = Date.now();
+    if (app.hostFails.size > 512) {
+      for (const [k, v] of app.hostFails.entries()) {
+        if (now - v.lastAt > 300000 && v.until <= now) app.hostFails.delete(k);
+      }
+    }
+    const rec = app.hostFails.get(key) || { count: 0, lastAt: 0, until: 0 };
+    if (now - rec.lastAt > 300000) rec.count = 0;
+    rec.count++;
+    rec.lastAt = now;
+    if (rec.count >= 5) {
+      rec.until = now + 300000;
+      rec.count = 0;
+    }
+    app.hostFails.set(key, rec);
+  }
+
   async function handleIncomingHostPush(inc, sourceRC) {
+    const sourceIp = String(inc.fromIp || "remote");
     let stream = null;
     try {
       stream = await dialRelayWS(sourceRC.hbbrURL, sourceRC.serverKey, inc.sessionUuid);
@@ -995,6 +1307,12 @@
       const passSalt = randomBytes(16);
       const { econn, transcript } = await handshakeAsHost(stream, app.identity, certs[0] || null, certs.slice(1), passSalt);
 
+      if (isHostPeerLocked(sourceIp)) {
+        await econn.writeJSON({ type: "auth.result", payload: { ok: false, error: "密码连续错误次数过多，请 5 分钟后再试" } });
+        econn.close();
+        return;
+      }
+
       const authFrame = await econn.readFrame(MAX_SIG_FRAME, 15000);
       if (authFrame.msgType !== MSG_JSON) { econn.close(); return; }
       const authEnv = JSON.parse(dec.decode(authFrame.payload));
@@ -1003,10 +1321,12 @@
       const gotProof = b64ToU8(authEnv.payload?.proof || "");
       const expectProof = await derivePassProof(app.tempPass, passSalt, transcript);
       if (!constantTimeEqual(gotProof, expectProof)) {
+        recordHostAuthFail(sourceIp);
         await econn.writeJSON({ type: "auth.result", payload: { ok: false, error: "访问密码不正确" } });
         econn.close();
         return;
       }
+      app.hostFails.delete(sourceIp);
 
       const mode = authEnv.payload?.mode || "desktop";
       await econn.writeJSON({
@@ -1029,6 +1349,10 @@
         fps: 8,
         quality: 68,
         closed: false,
+        lastSentSeq: 0,
+        lastAckSeq: 0,
+        lastSendAt: 0,
+        forceKeyframe: true,
         uploads: new Map(),
         close() {
           this.closed = true;
@@ -1038,18 +1362,27 @@
       app.hostSessions.add(sess);
       renderHostBanner();
 
-      // Screen streaming loop
+      // Screen streaming loop with WebSocket bufferedAmount & receiver ACK backpressure
       (async () => {
-        let seq = 0;
         while (!sess.closed) {
-          if (!sess.paused) {
+          const startedAt = performance.now();
+          const wsBuffered = econn.stream.ws?.bufferedAmount || 0;
+          const inFlight = sess.lastSentSeq - sess.lastAckSeq;
+          const ackStalled = performance.now() - sess.lastSendAt > 1200;
+          if (!sess.paused && wsBuffered <= 512 * 1024 && (inFlight < 3 || sess.forceKeyframe || ackStalled)) {
             const cap = await captureHostJPEG(sess.quality);
-            if (cap) {
-              seq++;
-              await econn.writeFrame(MSG_SCREEN, packScreenFrame(FRAME_JPEG, cap.w, cap.h, seq, cap.bytes)).catch(() => { sess.closed = true; });
+            if (cap && !sess.closed) {
+              sess.lastSentSeq = (sess.lastSentSeq + 1) >>> 0;
+              sess.lastSendAt = performance.now();
+              sess.forceKeyframe = false;
+              await econn.writeFrame(MSG_SCREEN, packScreenFrame(FRAME_JPEG, cap.w, cap.h, sess.lastSentSeq, cap.bytes)).catch(() => {
+                sess.closed = true;
+              });
             }
           }
-          await new Promise((r) => setTimeout(r, Math.max(80, Math.round(1000 / Math.max(1, sess.fps)))));
+          const interval = Math.max(80, Math.round(1000 / Math.max(1, sess.fps)));
+          const remain = Math.max(15, interval - Math.round(performance.now() - startedAt));
+          await new Promise((r) => setTimeout(r, remain));
         }
       })();
 
@@ -1065,6 +1398,13 @@
           sess.paused = true;
         } else if (msg.type === "desktop.resume") {
           sess.paused = false;
+          sess.forceKeyframe = true;
+        } else if (msg.type === "desktop.keyframe") {
+          sess.paused = false;
+          sess.forceKeyframe = true;
+        } else if (msg.type === "desktop.ack") {
+          const ackSeq = Number(p.seq) >>> 0;
+          if (ackSeq > sess.lastAckSeq) sess.lastAckSeq = ackSeq;
         } else if (msg.type === "desktop.config") {
           if (p.fps) sess.fps = Math.max(1, Math.min(20, Number(p.fps)));
           if (p.quality) sess.quality = Math.max(30, Math.min(92, Number(p.quality)));
@@ -1078,18 +1418,38 @@
           }));
           await econn.writeJSON({ type: "fs.list.res", reqId: msg.reqId, payload: { path: "/", entries } });
         } else if (msg.type === "fs.uploadStart") {
-          sess.uploads.set(p.transferId, { name: String(p.name || "upload.bin").replace(/[\\/]/g, "_"), chunks: [] });
+          const expectSize = Number(p.size) || 0;
+          if (expectSize > MAX_FILE_BYTES) {
+            await econn.writeJSON({ type: "fs.error", reqId: msg.reqId, payload: { transferId: p.transferId, message: "文件超过 50 MB 大小上限" } });
+            continue;
+          }
+          const safeName = String(p.name || "upload.bin").replace(/[\\/]/g, "_").replace(/^\.+/, "") || "upload.bin";
+          sess.uploads.set(p.transferId, { name: safeName, total: 0, chunks: [] });
           await econn.writeJSON({ type: "fs.uploadAck", reqId: msg.reqId, payload: { transferId: p.transferId } });
         } else if (msg.type === "fs.uploadChunk") {
           const up = sess.uploads.get(p.transferId);
-          if (up && p.dataB64) up.chunks.push(b64ToU8(p.dataB64));
+          if (up && p.dataB64) {
+            const chunk = b64ToU8(p.dataB64);
+            if (up.total + chunk.length > MAX_FILE_BYTES) {
+              sess.uploads.delete(p.transferId);
+              await econn.writeJSON({ type: "fs.error", reqId: msg.reqId, payload: { transferId: p.transferId, message: "上传数据超出 50 MB 上限" } });
+              continue;
+            }
+            up.total += chunk.length;
+            up.chunks.push(chunk);
+          }
         } else if (msg.type === "fs.uploadEnd") {
           const up = sess.uploads.get(p.transferId);
           sess.uploads.delete(p.transferId);
           if (up) {
             const full = concatBytes(...up.chunks);
             const hex = await sha256Hex(full);
+            if (p.sha256 && String(p.sha256).toLowerCase() !== hex.toLowerCase()) {
+              await econn.writeJSON({ type: "fs.error", reqId: msg.reqId, payload: { transferId: p.transferId, message: "SHA-256 完整性校验失败" } });
+              continue;
+            }
             app.virtualFiles.set(up.name, full);
+            renderHostInbox();
             await econn.writeJSON({ type: "fs.uploadDone", reqId: msg.reqId, payload: { transferId: p.transferId, path: "/" + up.name, sha256: hex } });
             toast(`收到远端上传文件: ${up.name}`);
           }
@@ -1110,6 +1470,7 @@
         } else if (msg.type === "fs.delete") {
           const name = String(p.path || "").replace(/^\/+/, "");
           app.virtualFiles.delete(name);
+          renderHostInbox();
           await econn.writeJSON({ type: "fs.op.res", reqId: msg.reqId, payload: { ok: true } });
         }
       }
@@ -1127,16 +1488,19 @@
     if (targetId.length < 6) throw new Error("请输入有效的 9 位设备识别码");
     if (!String(password || "").trim()) throw new Error("请输入访问密码");
 
-    // Order nodes by Geo-IP recommendation while automatically falling back across regions!
     const candidates = [];
-    if (app.geo?.isMainlandChina && app.cnRC?.connected) {
+    if (app.routeMode === "global") {
+      if (app.globalRC?.connected) candidates.push({ rc: app.globalRC, label: "海外节点 (Google)" });
+    } else if (app.routeMode === "cn") {
+      if (app.cnRC?.connected) candidates.push({ rc: app.cnRC, label: "大陆节点 (VPS)" });
+    } else if (app.geo?.isMainlandChina && app.cnRC?.connected) {
       candidates.push({ rc: app.cnRC, label: "大陆节点 (VPS)" });
       if (app.globalRC?.connected) candidates.push({ rc: app.globalRC, label: "海外节点 (Google)" });
     } else {
       if (app.globalRC?.connected) candidates.push({ rc: app.globalRC, label: "海外节点 (Google)" });
       if (app.cnRC?.connected) candidates.push({ rc: app.cnRC, label: "大陆节点 (VPS)" });
     }
-    if (!candidates.length) throw new Error("当前尚未连接到信令节点，请稍候重试");
+    if (!candidates.length) throw new Error("当前所选信令节点尚未就绪，请稍候或检查节点策略");
 
     let chosen = null;
     let connRes = null;
@@ -1149,7 +1513,16 @@
       } catch (err) {
         lastErr = err;
         const msg = String(err.message || "");
-        if (err.code === "BAD_KEY" || (!msg.includes("未找到") && !msg.includes("不在线") && !msg.includes("未在线") && !msg.includes("超时") && err.code !== "ID_NOT_FOUND" && err.code !== "PEER_OFFLINE")) {
+        if (
+          err.code === "BAD_KEY" ||
+          (!msg.includes("未找到") &&
+            !msg.includes("不在线") &&
+            !msg.includes("未在线") &&
+            !msg.includes("超时") &&
+            !msg.includes("断开") &&
+            err.code !== "ID_NOT_FOUND" &&
+            err.code !== "PEER_OFFLINE")
+        ) {
           break;
         }
       }
@@ -1217,6 +1590,27 @@
   const stage = $("sess-stage");
   const cursorEl = $("virtual-cursor");
 
+  function fitMobileCanvas() {
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    const cw = canvas.width || 1280;
+    const ch = canvas.height || 720;
+    if (sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0) return;
+    const ratio = Math.min(sw / cw, sh / ch);
+    canvas.style.width = `${Math.max(1, Math.floor(cw * ratio))}px`;
+    canvas.style.height = `${Math.max(1, Math.floor(ch * ratio))}px`;
+    updateVirtualCursorDOM();
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      if (app.ctrl) fitMobileCanvas();
+    }).observe(stage);
+  }
+  window.addEventListener("resize", () => {
+    if (app.ctrl) fitMobileCanvas();
+  });
+
   function setSessStatus(msg) {
     const box = $("sess-status-box");
     if (!msg) {
@@ -1228,6 +1622,11 @@
   }
 
   function applyCanvasTransform() {
+    if (app.scale <= 1.001) {
+      app.scale = 1;
+      app.panX = 0;
+      app.panY = 0;
+    }
     if (app.scale === 1 && app.panX === 0 && app.panY === 0) {
       canvas.style.transform = "";
     } else {
@@ -1264,26 +1663,60 @@
       el.classList.remove("hidden");
       if (id === "sheet-files") sendCtrl("fs.list", { path: app.ctrl?.fsPath || "/" });
       if (id === "sheet-term") sendCtrl("term.open", { termId: "default" });
+    } else if (app.ctrl && (id === "sheet-files" || id === "sheet-term")) {
+      sendCtrl("desktop.resume", {});
+      sendCtrl("desktop.keyframe", {});
     }
+    if (app.ctrl) requestAnimationFrame(fitMobileCanvas);
   }
 
   document.querySelectorAll("[data-close-sheet]").forEach((b) => {
-    b.addEventListener("click", () => $(b.dataset.closeSheet)?.classList.add("hidden"));
+    b.addEventListener("click", () => {
+      const sheetId = b.dataset.closeSheet;
+      $(sheetId)?.classList.add("hidden");
+      if (app.ctrl && (sheetId === "sheet-files" || sheetId === "sheet-term")) {
+        sendCtrl("desktop.resume", {});
+        sendCtrl("desktop.keyframe", {});
+      }
+      if (app.ctrl) requestAnimationFrame(fitMobileCanvas);
+    });
   });
 
-  function sendCtrl(type, payload = {}) {
+  function sendCtrl(type, payload = {}, reqId = undefined) {
     if (!app.ctrl) return;
-    app.ctrl.econn.writeJSON({ type, payload }).catch(() => {});
+    const msg = reqId ? { type, reqId, payload } : { type, payload };
+    app.ctrl.econn.writeJSON(msg).catch(() => {});
+  }
+
+  function updateShortcutSheetForOS(hostOS) {
+    const os = String(hostOS || "").toLowerCase();
+    const isAndroid = os === "android";
+    const isPC = os === "linux" || os === "windows" || os === "darwin" || os === "macos";
+    document.querySelectorAll('[data-os-group="android"]').forEach((el) => {
+      el.classList.toggle("hidden", isPC);
+    });
+    document.querySelectorAll('[data-os-group="pc"]').forEach((el) => {
+      el.classList.toggle("hidden", isAndroid);
+    });
+    const title = $("sheet-keys-title");
+    if (title) {
+      title.textContent = isAndroid ? "快捷操作 (安卓设备)" : (isPC ? "快捷按键 (远程电脑)" : "快捷按键 (电脑 / 安卓通用)");
+    }
   }
 
   function startMobileSession(sess) {
-    app.ctrl = {
+    if (app.ctrl) {
+      endMobileSession("");
+    }
+    const ctrl = {
       ...sess,
       fsPath: "/",
       fsEntries: [],
       downloads: {},
       uploadWaiters: {},
+      pingTimer: null,
     };
+    app.ctrl = ctrl;
     app.scale = 1;
     app.panX = 0;
     app.panY = 0;
@@ -1295,6 +1728,7 @@
     app.lastFpsTick = Date.now();
     applyCanvasTransform();
     closeAllSheets();
+    updateShortcutSheetForOS(sess.hostInfo?.os);
 
     const hw = Number(sess.hostInfo?.width) || 1280;
     const hh = Number(sess.hostInfo?.height) || 720;
@@ -1310,6 +1744,14 @@
     $("sess-fps").textContent = "-- FPS";
     $("pwa-term-out").textContent = "";
 
+    requestAnimationFrame(fitMobileCanvas);
+
+    ctrl.pingTimer = setInterval(() => {
+      if (app.ctrl === ctrl) {
+        sendCtrl("ping", { ts: Date.now() }, "hb-" + randomHex(3));
+      }
+    }, 20000);
+
     if (sess.mode === "files") {
       setSessStatus("");
       toggleSheet("sheet-files");
@@ -1322,14 +1764,23 @@
     }
 
     updateVirtualCursorDOM();
-    readControllerLoop(app.ctrl);
+    readControllerLoop(ctrl);
   }
 
   function endMobileSession(msg) {
     const c = app.ctrl;
     app.ctrl = null;
     app.pendingFrame = null;
+    pointers.clear();
+    if (gestureState?.longTimer) clearTimeout(gestureState.longTimer);
+    gestureState = null;
     if (c) {
+      clearInterval(c.pingTimer);
+      for (const fn of Object.values(c.uploadWaiters || {})) {
+        fn?.(new Error("会话已断开"));
+      }
+      c.downloads = {};
+      c.uploadWaiters = {};
       c.econn.writeJSON({ type: "session.bye", payload: {} }).catch(() => {});
       c.econn.close();
     }
@@ -1370,22 +1821,28 @@
         const ft = bytes[1];
         const w = dv.getUint16(4, true);
         const h = dv.getUint16(6, true);
+        const seq = dv.getUint32(8, true);
         const pLen = dv.getUint32(12, true);
         if (16 + pLen !== bytes.length) continue;
         const blob = new Blob([bytes.subarray(16)], { type: ft === 0x02 ? "image/png" : "image/jpeg" });
         const bmp = await createImageBitmap(blob);
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
-          updateVirtualCursorDOM();
+        try {
+          if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+            fitMobileCanvas();
+          }
+          ctx.drawImage(bmp, 0, 0);
+        } finally {
+          bmp.close();
         }
-        ctx.drawImage(bmp, 0, 0);
-        bmp.close();
+        sendCtrl("desktop.ack", { seq });
         setSessStatus("");
         app.frameCount++;
         const now = Date.now();
         if (!app.gotFirstFrame) {
           app.gotFirstFrame = true;
+          fitMobileCanvas();
           $("sess-fps").textContent = `${w}×${h} · 实时`;
         } else if (now - app.lastFpsTick >= 1000) {
           const fps = ((app.frameCount * 1000) / (now - app.lastFpsTick)).toFixed(1);
@@ -1418,36 +1875,46 @@
         sendCtrl("fs.list", { path: ctrl.fsPath });
         break;
       case "fs.error":
+        if (p.transferId && ctrl.uploadWaiters[p.transferId]) {
+          ctrl.uploadWaiters[p.transferId](new Error(p.message || "上传被拒绝"));
+        }
         toast(p.message || "文件操作失败");
         break;
       case "fs.uploadAck":
-        ctrl.uploadWaiters[p.transferId]?.();
+        ctrl.uploadWaiters[p.transferId]?.(null);
         break;
       case "fs.uploadDone":
         toast("文件上传校验成功");
         sendCtrl("fs.list", { path: ctrl.fsPath });
         break;
-      case "fs.downloadChunk":
-        if (!ctrl.downloads[p.transferId]) ctrl.downloads[p.transferId] = { name: p.name, chunks: [] };
-        ctrl.downloads[p.transferId].chunks.push(b64ToU8(p.dataB64));
+      case "fs.downloadChunk": {
+        const tid = p.transferId || msg.reqId || "default";
+        if (!ctrl.downloads[tid]) ctrl.downloads[tid] = { name: p.name, total: 0, chunks: [] };
+        const chunk = b64ToU8(p.dataB64);
+        if (ctrl.downloads[tid].total + chunk.length > MAX_FILE_BYTES) {
+          delete ctrl.downloads[tid];
+          toast("下载文件超过 50 MB 浏览器内存保护上限");
+          break;
+        }
+        ctrl.downloads[tid].total += chunk.length;
+        ctrl.downloads[tid].chunks.push(chunk);
         break;
+      }
       case "fs.downloadEnd": {
-        const dl = ctrl.downloads[p.transferId];
-        delete ctrl.downloads[p.transferId];
+        const tid = p.transferId || msg.reqId || "default";
+        const dl = ctrl.downloads[tid];
+        delete ctrl.downloads[tid];
         if (!dl) break;
-        const blob = new Blob(dl.chunks);
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = p.name || dl.name || "download.bin";
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
-        toast(`已下载 ${a.download}`);
+        const full = concatBytes(...dl.chunks);
+        const filename = p.name || dl.name || "download.bin";
+        triggerBlobDownload(full, filename);
+        toast(`已下载 ${filename}`);
         break;
       }
       case "term.data": {
         const pre = $("pwa-term-out");
-        pre.textContent += p.data || "";
+        const combined = (pre.textContent || "") + (p.data || "");
+        pre.textContent = combined.length > MAX_TERM_CHARS ? combined.slice(combined.length - MAX_TERM_CHARS) : combined;
         pre.scrollTop = pre.scrollHeight;
         break;
       }
@@ -1471,9 +1938,10 @@
 
   function clientToNorm(clientX, clientY) {
     const r = canvas.getBoundingClientRect();
+    const inside = clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom;
     const nx = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
     const ny = Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height)));
-    return { nx, ny };
+    return { nx, ny, inside };
   }
 
   const pointers = new Map();
@@ -1487,11 +1955,25 @@
 
     if (pointers.size === 2) {
       if (gestureState?.longTimer) clearTimeout(gestureState.longTimer);
+      if (gestureState?.type === "direct" && !gestureState.longFired) {
+        sendCtrl("input.mouse", { op: "up", nx: app.cursorNX, ny: app.cursorNY, button: gestureState.button });
+      }
       const pts = Array.from(pointers.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const midX = (pts[0].x + pts[1].x) / 2;
       const midY = (pts[0].y + pts[1].y) / 2;
-      gestureState = { type: "pinch", startDist: Math.max(10, dist), startScale: app.scale, startMidX: midX, startMidY: midY, startPanX: app.panX, startPanY: app.panY };
+      const sr = stage.getBoundingClientRect();
+      gestureState = {
+        type: "pinch",
+        startDist: Math.max(10, dist),
+        startScale: app.scale,
+        startMidX: midX,
+        startMidY: midY,
+        stageCenterX: sr.left + sr.width / 2,
+        stageCenterY: sr.top + sr.height / 2,
+        startPanX: app.panX,
+        startPanY: app.panY,
+      };
       return;
     }
 
@@ -1501,20 +1983,24 @@
       if (app.touchMode === "trackpad") {
         gestureState = { type: "trackpad", startX, startY, lastX: startX, lastY: startY, moved: false, downAt: Date.now() };
       } else {
-        const { nx, ny } = clientToNorm(startX, startY);
+        const { nx, ny, inside } = clientToNorm(startX, startY);
+        if (!inside) {
+          gestureState = null;
+          return;
+        }
         app.cursorNX = nx;
         app.cursorNY = ny;
         const btn = e.button === 2 ? "right" : "left";
         sendCtrl("input.mouse", { op: "down", nx, ny, button: btn });
         const longTimer = e.pointerType === "touch" ? setTimeout(() => {
-          if (gestureState && !gestureState.moved) {
+          if (gestureState && gestureState.type === "direct" && !gestureState.moved) {
             gestureState.longFired = true;
             sendCtrl("input.mouse", { op: "up", nx, ny, button: "left" });
             sendCtrl("input.mouse", { op: "click", nx, ny, button: "right" });
             toast("已触发右键长按");
           }
         }, 550) : null;
-        gestureState = { type: "direct", startX, startY, moved: false, longFired: false, longTimer, button: btn };
+        gestureState = { type: "direct", startX, startY, moved: false, longFired: false, longTimer, button: btn, lastMoveSent: 0 };
       }
     }
   });
@@ -1523,7 +2009,8 @@
     if (!app.ctrl) return;
     if (!pointers.has(e.pointerId)) {
       if (e.pointerType === "mouse" && app.touchMode === "direct") {
-        const { nx, ny } = clientToNorm(e.clientX, e.clientY);
+        const { nx, ny, inside } = clientToNorm(e.clientX, e.clientY);
+        if (!inside) return;
         app.cursorNX = nx;
         app.cursorNY = ny;
         sendCtrl("input.mouse", { op: "move", nx, ny });
@@ -1537,9 +2024,11 @@
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const midX = (pts[0].x + pts[1].x) / 2;
       const midY = (pts[0].y + pts[1].y) / 2;
-      app.scale = Math.max(1, Math.min(4, gestureState.startScale * (dist / gestureState.startDist)));
-      app.panX = gestureState.startPanX + (midX - gestureState.startMidX);
-      app.panY = gestureState.startPanY + (midY - gestureState.startMidY);
+      const newScale = Math.max(1, Math.min(4, gestureState.startScale * (dist / gestureState.startDist)));
+      const scaleRatio = newScale / Math.max(0.01, gestureState.startScale);
+      app.scale = newScale;
+      app.panX = (midX - gestureState.stageCenterX) - ((gestureState.startMidX - gestureState.stageCenterX) - gestureState.startPanX) * scaleRatio;
+      app.panY = (midY - gestureState.stageCenterY) - ((gestureState.startMidY - gestureState.stageCenterY) - gestureState.startPanY) * scaleRatio;
       applyCanvasTransform();
       return;
     }
@@ -1565,18 +2054,25 @@
       const { nx, ny } = clientToNorm(e.clientX, e.clientY);
       app.cursorNX = nx;
       app.cursorNY = ny;
-      sendCtrl("input.mouse", { op: "move", nx, ny });
+      const now = performance.now();
+      if (now - gestureState.lastMoveSent >= 18) {
+        gestureState.lastMoveSent = now;
+        sendCtrl("input.mouse", { op: "move", nx, ny });
+      }
     }
   });
 
   function onPointerEnd(e) {
     pointers.delete(e.pointerId);
+    try { stage.releasePointerCapture?.(e.pointerId); } catch (_) {}
     if (!app.ctrl || !gestureState) return;
     if (gestureState.longTimer) clearTimeout(gestureState.longTimer);
     if (gestureState.type === "trackpad" && !gestureState.moved && Date.now() - gestureState.downAt < 320) {
       sendCtrl("input.mouse", { op: "click", nx: app.cursorNX, ny: app.cursorNY, button: "left" });
     } else if (gestureState.type === "direct" && !gestureState.longFired) {
       const { nx, ny } = clientToNorm(e.clientX, e.clientY);
+      app.cursorNX = nx;
+      app.cursorNY = ny;
       sendCtrl("input.mouse", { op: "up", nx, ny, button: gestureState.button });
     }
     if (pointers.size === 0) gestureState = null;
@@ -1596,20 +2092,41 @@
     toast("已发送右键点击");
   });
 
-  // Soft Keyboard & Shortcuts
+  // Soft Keyboard (IME-safe) & Shortcuts
   const kbInput = $("soft-kb-input");
-  $("btn-open-kb").addEventListener("click", () => {
-    kbInput.value = "";
-    kbInput.focus();
-    toast("已唤起输入键盘");
-  });
-  kbInput.addEventListener("input", () => {
+  let imeComposing = false;
+
+  function flushKbInput() {
     if (kbInput.value) {
       sendCtrl("input.text", { text: kbInput.value });
       kbInput.value = "";
     }
+  }
+
+  $("btn-open-kb").addEventListener("click", () => {
+    kbInput.value = "";
+    kbInput.focus({ preventScroll: true });
+    toast("已唤起输入键盘");
+  });
+  kbInput.addEventListener("compositionstart", () => {
+    imeComposing = true;
+  });
+  kbInput.addEventListener("compositionend", () => {
+    imeComposing = false;
+    flushKbInput();
+  });
+  kbInput.addEventListener("beforeinput", (e) => {
+    if (e.inputType === "deleteContentBackward" && !kbInput.value && !imeComposing) {
+      e.preventDefault();
+      sendCtrl("input.key", { op: "press", key: "Backspace" });
+    }
+  });
+  kbInput.addEventListener("input", (e) => {
+    if (e.isComposing || imeComposing) return;
+    flushKbInput();
   });
   kbInput.addEventListener("keydown", (e) => {
+    if (e.isComposing || imeComposing) return;
     if (["Enter", "Backspace", "Escape", "Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
       e.preventDefault();
       sendCtrl("input.key", { op: "press", key: e.key });
@@ -1666,7 +2183,7 @@
         b.type = "button";
         b.className = "btn-sm";
         b.textContent = `[目录] ${item.name}`;
-        b.addEventListener("click", () => sendCtrl("fs.list", { path: item.path }));
+        b.addEventListener("click", () => sendCtrl("fs.list", { path: item.path }, "ls-" + randomHex(4)));
         li.appendChild(b);
       } else {
         const info = document.createElement("div");
@@ -1675,7 +2192,7 @@
         dl.type = "button";
         dl.className = "btn-sm btn-primary";
         dl.textContent = "下载";
-        dl.addEventListener("click", () => sendCtrl("fs.download", { path: item.path }));
+        dl.addEventListener("click", () => sendCtrl("fs.download", { path: item.path }, "dl-" + randomHex(4)));
         li.append(info, dl);
       }
       ul.appendChild(li);
@@ -1686,26 +2203,52 @@
     if (!app.ctrl) return;
     const p = app.ctrl.fsPath.replace(/\/+$/, "");
     const idx = p.lastIndexOf("/");
-    sendCtrl("fs.list", { path: idx <= 0 ? "/" : p.slice(0, idx) });
+    sendCtrl("fs.list", { path: idx <= 0 ? "/" : p.slice(0, idx) }, "ls-" + randomHex(4));
   });
   $("btn-pwa-fs-refresh").addEventListener("click", () => {
-    if (app.ctrl) sendCtrl("fs.list", { path: app.ctrl.fsPath });
+    if (app.ctrl) sendCtrl("fs.list", { path: app.ctrl.fsPath }, "ls-" + randomHex(4));
   });
   $("pwa-fs-upload").addEventListener("change", async (e) => {
     if (!app.ctrl || !e.target.files?.length) return;
+    const activeCtrl = app.ctrl;
     for (const file of e.target.files) {
+      if (app.ctrl !== activeCtrl) break;
+      if (file.size > MAX_FILE_BYTES) {
+        toast(`文件 ${file.name} 超过 50 MB 上限`);
+        continue;
+      }
       const tid = "up-" + randomHex(6);
       const ab = await file.arrayBuffer();
       const bytes = new Uint8Array(ab);
       const hash = await sha256Hex(ab);
-      const ackP = new Promise((res) => { app.ctrl.uploadWaiters[tid] = res; });
-      sendCtrl("fs.uploadStart", { transferId: tid, dir: app.ctrl.fsPath, name: file.name, size: bytes.length });
-      await Promise.race([ackP, new Promise((r) => setTimeout(r, 3500))]);
-      delete app.ctrl.uploadWaiters[tid];
-      for (let off = 0; off < bytes.length; off += 32768) {
-        sendCtrl("fs.uploadChunk", { transferId: tid, dataB64: u8ToB64(bytes.subarray(off, Math.min(bytes.length, off + 32768))) });
+      const ackErr = await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          delete activeCtrl.uploadWaiters[tid];
+          resolve(new Error("等待远端接收响应超时"));
+        }, 5000);
+        activeCtrl.uploadWaiters[tid] = (err) => {
+          clearTimeout(timer);
+          delete activeCtrl.uploadWaiters[tid];
+          resolve(err || null);
+        };
+        sendCtrl("fs.uploadStart", { transferId: tid, dir: activeCtrl.fsPath, name: file.name, size: bytes.length }, tid);
+      });
+      if (ackErr) {
+        toast(String(ackErr.message || ackErr));
+        continue;
       }
-      sendCtrl("fs.uploadEnd", { transferId: tid, sha256: hash });
+      let chunkIdx = 0;
+      for (let off = 0; off < bytes.length; off += 32768) {
+        if (app.ctrl !== activeCtrl) break;
+        sendCtrl("fs.uploadChunk", { transferId: tid, dataB64: u8ToB64(bytes.subarray(off, Math.min(bytes.length, off + 32768))) }, tid);
+        chunkIdx++;
+        if (chunkIdx % 8 === 0) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+      if (app.ctrl === activeCtrl) {
+        sendCtrl("fs.uploadEnd", { transferId: tid, sha256: hash }, tid);
+      }
     }
     e.target.value = "";
   });
@@ -1722,11 +2265,29 @@
   // ==================== BOOTSTRAP ====================
   async function boot() {
     updateStandaloneBadge();
+    updateHostShareHint();
     loadFavorites();
     renderFavorites();
+    renderHostInbox();
+    loadRouteMode();
 
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    const cryptoCheck = await checkWebCryptoSupport();
+    if (!cryptoCheck.ok) {
+      const badge = $("node-badge");
+      if (badge) {
+        badge.textContent = "浏览器加密环境受限";
+        badge.className = "badge badge-warn";
+      }
+      const errEl = $("pwa-connect-err");
+      if (errEl) {
+        errEl.textContent = cryptoCheck.reason;
+        errEl.classList.remove("hidden");
+      }
+      return;
     }
 
     app.identity = await loadOrCreateIdentity();
@@ -1751,7 +2312,6 @@
       handleIncomingHostPush,
       () => { updateNodeBadges(); refreshOnlineFavorites(); }
     );
-    app.globalRC.start();
 
     if (app.pwaConfig.cnAvailable) {
       app.cnRC = new NodeRendezvous(
@@ -1763,10 +2323,9 @@
         handleIncomingHostPush,
         () => { updateNodeBadges(); refreshOnlineFavorites(); }
       );
-      app.cnRC.start();
     }
 
-    updateNodeBadges();
+    applyRouteMode(app.routeMode, false);
   }
 
   boot();

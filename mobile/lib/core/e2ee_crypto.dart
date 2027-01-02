@@ -75,14 +75,17 @@ class DeviceIdentity {
     }
 
     final created = await generate();
-    await file.writeAsString(
+    final tmpFile = File('${dir.path}/identity.json.tmp.${randomHex(4)}');
+    await tmpFile.writeAsString(
       const JsonEncoder.withIndent('  ').convert({
         'id': created.id,
         'uuid': created.uuid,
         'seedB64': base64Encode(created.seed32),
         'pubB64': created.pubB64,
       }),
+      flush: true,
     );
+    await tmpFile.rename(file.path);
     return created;
   }
 }
@@ -198,6 +201,16 @@ Future<String> sha256Hex(List<int> bytes) async {
   return bytesToHex(digest.bytes);
 }
 
+Future<String> sha256HexStream(Stream<List<int>> byteStream) async {
+  final sink = _sha256.newHashSink();
+  await for (final chunk in byteStream) {
+    sink.add(chunk);
+  }
+  sink.close();
+  final digest = await sink.hash();
+  return bytesToHex(digest.bytes);
+}
+
 /// Bidirectional AES-256-GCM encrypted connection matching Go `protocol.EncryptedConn`.
 class EncryptedSessionConn {
   final ByteStreamConn raw;
@@ -290,9 +303,13 @@ class EncryptedSessionConn {
         final ctLen = ByteData.sublistView(hdr).getUint32(0, Endian.big);
         const overhead = 16;
         if (ctLen < 1 + overhead || ctLen > maxSize + 1 + overhead) {
+          unawaited(raw.close());
           throw FormatException('加密帧长度异常: $ctLen');
         }
-        final ct = await raw.readExact(ctLen, timeout: timeout);
+        final ct = await raw.readExact(
+          ctLen,
+          timeout: timeout ?? const Duration(seconds: 45),
+        );
         final seq = _recvSeq++;
         final (nonce, aad) = _buildNonceAndAad(seq);
         final cipherPart = Uint8List.sublistView(ct, 0, ctLen - overhead);
@@ -300,7 +317,7 @@ class EncryptedSessionConn {
         final box = SecretBox(
           cipherPart,
           nonce: nonce,
-          mac: Mac(Uint8List.fromList(macPart)),
+          mac: Mac(macPart),
         );
         final plain = await _aesGcm.decrypt(
           box,
@@ -308,12 +325,15 @@ class EncryptedSessionConn {
           aad: aad,
         );
         if (plain.isEmpty) {
+          unawaited(raw.close());
           throw const FormatException('解密后的帧为空');
         }
-        completer.complete(
-          WireFrame(plain[0], Uint8List.fromList(plain.sublist(1))),
-        );
+        final payloadView = plain is Uint8List
+            ? Uint8List.sublistView(plain, 1)
+            : Uint8List.fromList(plain.sublist(1));
+        completer.complete(WireFrame(plain[0], payloadView));
       } catch (e, st) {
+        unawaited(raw.close());
         completer.completeError(e, st);
       }
     });

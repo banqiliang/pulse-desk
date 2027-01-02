@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,15 @@ func parseServerHostPort(raw string, defaultPort int) (host string, addr string)
 	return s, net.JoinHostPort(s, strconv.Itoa(defaultPort))
 }
 
+func sameURLHost(a, b string) bool {
+	ua, erra := url.Parse(strings.TrimSpace(a))
+	ub, errb := url.Parse(strings.TrimSpace(b))
+	if erra != nil || errb != nil || ua.Hostname() == "" || ub.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Hostname(), ub.Hostname())
+}
+
 func resolveRelayAddr(relayFromServer, configuredRelay, idServer string) string {
 	cfgRel := strings.TrimSpace(configuredRelay)
 	srvRel := strings.TrimSpace(relayFromServer)
@@ -48,16 +58,21 @@ func resolveRelayAddr(relayFromServer, configuredRelay, idServer string) string 
 			return addr
 		}
 	}
+	if protocol.IsWebSocketEndpoint(idSrv) {
+		if srvRel != "" && protocol.IsWebSocketEndpoint(srvRel) && sameURLHost(srvRel, idSrv) {
+			if wsURL, err := protocol.ResolveWSEndpoint(srvRel, "/ws/hbbr"); err == nil {
+				return wsURL
+			}
+		}
+		if wsURL, err := protocol.ResolveWSEndpoint(idSrv, "/ws/hbbr"); err == nil {
+			return wsURL
+		}
+	}
 	if srvRel != "" {
 		if protocol.IsWebSocketEndpoint(srvRel) {
 			if wsURL, err := protocol.ResolveWSEndpoint(srvRel, "/ws/hbbr"); err == nil {
 				return wsURL
 			}
-		}
-	}
-	if protocol.IsWebSocketEndpoint(idSrv) && srvRel == "" {
-		if wsURL, err := protocol.ResolveWSEndpoint(idSrv, "/ws/hbbr"); err == nil {
-			return wsURL
 		}
 	}
 
@@ -282,6 +297,8 @@ type RendezvousClient struct {
 	lastError     string
 	stopCh        chan struct{}
 	stopped       bool
+	onlineMu      sync.Mutex
+	connMu        sync.Mutex
 	pendingOnline chan protocol.OnlineQueryRes
 	pendingConn   chan protocol.ConnectRes
 }
@@ -582,6 +599,9 @@ func (rc *RendezvousClient) OnlineQuery(ids []string) ([]bool, error) {
 	if len(ids) == 0 {
 		return []bool{}, nil
 	}
+	rc.onlineMu.Lock()
+	defer rc.onlineMu.Unlock()
+
 	ch := make(chan protocol.OnlineQueryRes, 1)
 	rc.mu.Lock()
 	rc.pendingOnline = ch
@@ -615,6 +635,9 @@ func (rc *RendezvousClient) OnlineQuery(ids []string) ([]bool, error) {
 }
 
 func (rc *RendezvousClient) RequestConnect(targetID string, forceRelay bool) (protocol.ConnectRes, error) {
+	rc.connMu.Lock()
+	defer rc.connMu.Unlock()
+
 	ch := make(chan protocol.ConnectRes, 1)
 	rc.mu.Lock()
 	rc.pendingConn = ch

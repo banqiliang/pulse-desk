@@ -27,7 +27,7 @@ const String accessCodeAlphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
 const String appVersion = String.fromEnvironment(
   'PULSEDESK_VERSION',
-  defaultValue: '1.2.0',
+  defaultValue: '1.2.1',
 );
 
 const String defaultCnServer = String.fromEnvironment(
@@ -308,6 +308,7 @@ class WireFrame {
 /// (Mainland VPS / LAN direct) or [WebSocket] (`ws://` / `wss://` Google Cloud).
 class ByteStreamConn {
   final String remoteLabel;
+  final String peerIp;
   final Future<void> Function(Uint8List data) _writer;
   final Future<void> Function() _closer;
 
@@ -323,14 +324,17 @@ class ByteStreamConn {
 
   ByteStreamConn._({
     required this.remoteLabel,
+    required this.peerIp,
     required this._writer,
     required this._closer,
   });
 
   factory ByteStreamConn.fromSocket(Socket socket) {
     String remote;
+    String ip = '';
     try {
-      remote = '${socket.remoteAddress.address}:${socket.remotePort}';
+      ip = socket.remoteAddress.address;
+      remote = '$ip:${socket.remotePort}';
     } catch (_) {
       remote = 'tcp-peer';
     }
@@ -343,6 +347,7 @@ class ByteStreamConn {
 
     conn = ByteStreamConn._(
       remoteLabel: remote,
+      peerIp: ip,
       writer: (Uint8List data) async {
         socket.add(data);
         await socket.flush();
@@ -380,6 +385,7 @@ class ByteStreamConn {
 
     conn = ByteStreamConn._(
       remoteLabel: label,
+      peerIp: '',
       writer: (Uint8List data) async {
         const chunkCap = 64 * 1024;
         var offset = 0;
@@ -441,8 +447,22 @@ class ByteStreamConn {
     String wsUrl, {
     Duration timeout = const Duration(seconds: 8),
   }) async {
-    final ws = await WebSocket.connect(wsUrl).timeout(timeout);
-    return ByteStreamConn.fromWebSocket(ws, label: wsUrl);
+    var timedOut = false;
+    final wsFuture = WebSocket.connect(wsUrl);
+    try {
+      final ws = await wsFuture.timeout(timeout);
+      return ByteStreamConn.fromWebSocket(ws, label: wsUrl);
+    } on TimeoutException {
+      timedOut = true;
+      unawaited(
+        wsFuture.then((ws) {
+          if (timedOut) {
+            ws.close().catchError((_) {});
+          }
+        }, onError: (_) {}),
+      );
+      rethrow;
+    }
   }
 
   bool get isClosed => _closed || _eof;
@@ -514,17 +534,23 @@ class ByteStreamConn {
         }
         final waiter = Completer<void>();
         _waiter = waiter;
-        if (deadline != null) {
-          final rem = deadline.difference(DateTime.now());
-          if (rem <= Duration.zero) {
-            throw TimeoutException('读取数据超时');
+        try {
+          if (deadline != null) {
+            final rem = deadline.difference(DateTime.now());
+            if (rem <= Duration.zero) {
+              throw TimeoutException('读取数据超时');
+            }
+            await waiter.future.timeout(
+              rem,
+              onTimeout: () => throw TimeoutException('读取数据超时'),
+            );
+          } else {
+            await waiter.future;
           }
-          await waiter.future.timeout(
-            rem,
-            onTimeout: () => throw TimeoutException('读取数据超时'),
-          );
-        } else {
-          await waiter.future;
+        } finally {
+          if (_waiter == waiter) {
+            _waiter = null;
+          }
         }
       }
 
@@ -556,7 +582,7 @@ class ByteStreamConn {
     final body = await readExact(total, timeout: timeout);
     return WireFrame(
       body[0],
-      Uint8List.fromList(Uint8List.sublistView(body, 1)),
+      Uint8List.sublistView(body, 1),
     );
   }
 

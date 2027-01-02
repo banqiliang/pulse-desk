@@ -37,11 +37,24 @@ class ActiveIncomingSessionInfo {
   });
 }
 
+class InboxFileEntry {
+  final String name;
+  final String path;
+  final bool isDir;
+  final int sizeBytes;
+
+  const InboxFileEntry({
+    required this.name,
+    required this.path,
+    required this.isDir,
+    required this.sizeBytes,
+  });
+}
+
 class _ActiveUploadState {
   final String tmpPath;
   final String targetPath;
   final IOSink sink;
-  final BytesBuilder bytes = BytesBuilder(copy: false);
   int total = 0;
 
   _ActiveUploadState({
@@ -51,12 +64,23 @@ class _ActiveUploadState {
   });
 }
 
+bool _bytesEqual(Uint8List a, Uint8List b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
 /// Sandboxed E2EE File Manager restricted to `<storageDir>/shared_files`.
 class SandboxedFileJail {
   final String rootPath;
+  final VoidCallback? onChanged;
   final Map<String, _ActiveUploadState> _uploads = {};
 
-  SandboxedFileJail(String rawRoot) : rootPath = Directory(rawRoot).absolute.path;
+  SandboxedFileJail(String rawRoot, {this.onChanged})
+    : rootPath = Directory(rawRoot).absolute.path;
 
   Future<void> ensureInitialized() async {
     final dir = Directory(rootPath);
@@ -149,6 +173,18 @@ class SandboxedFileJail {
     }
   }
 
+  String _sanitizeFsError(Object err) {
+    if (err is ArgumentError) {
+      return (err.message ?? '请求参数无效').toString();
+    }
+    if (err is FileSystemException) {
+      return err.osError?.message.isNotEmpty == true
+          ? '文件操作失败: ${err.osError!.message}'
+          : '文件操作失败: ${err.message}';
+    }
+    return '文件操作失败';
+  }
+
   Future<void> handleMessage(
     Map<String, dynamic> msg,
     Future<void> Function(Map<String, dynamic>) send,
@@ -159,11 +195,14 @@ class SandboxedFileJail {
         ? (msg['payload'] as Map<String, dynamic>)
         : <String, dynamic>{};
 
-    Future<void> sendErr(String errMsg) {
+    Future<void> sendErr(String errMsg, {String transferId = ''}) {
       return send({
         'type': 'fs.error',
         if (reqId.isNotEmpty) 'reqId': reqId,
-        'payload': {'message': errMsg},
+        'payload': {
+          'message': errMsg,
+          if (transferId.isNotEmpty) 'transferId': transferId,
+        },
       });
     }
 
@@ -214,6 +253,7 @@ class SandboxedFileJail {
         case 'fs.mkdir':
           final target = resolveSafe((payload['path'] ?? '').toString());
           await Directory(target).create(recursive: true);
+          onChanged?.call();
           await send({
             'type': 'fs.op.res',
             if (reqId.isNotEmpty) 'reqId': reqId,
@@ -230,6 +270,7 @@ class SandboxedFileJail {
           } else {
             await File(from).rename(to);
           }
+          onChanged?.call();
           await send({
             'type': 'fs.op.res',
             if (reqId.isNotEmpty) 'reqId': reqId,
@@ -249,6 +290,7 @@ class SandboxedFileJail {
           } else if (typeStat != FileSystemEntityType.notFound) {
             await File(target).delete();
           }
+          onChanged?.call();
           await send({
             'type': 'fs.op.res',
             if (reqId.isNotEmpty) 'reqId': reqId,
@@ -268,34 +310,61 @@ class SandboxedFileJail {
             await sendErr('文件超过 50 MB 上限');
             return;
           }
-          final bytes = await file.readAsBytes();
           final name = file.uri.pathSegments.where((s) => s.isNotEmpty).last;
+          final tid = reqId.isNotEmpty ? reqId : 'dl-${randomHex(4)}';
           var idx = 0;
-          for (var off = 0; off < bytes.length; off += fileChunkBytes) {
-            final end = (off + fileChunkBytes < bytes.length)
-                ? off + fileChunkBytes
-                : bytes.length;
-            final slice = Uint8List.sublistView(bytes, off, end);
+          var carry = BytesBuilder(copy: false);
+          await for (final block in file.openRead()) {
+            carry.add(block);
+            if (carry.length >= fileChunkBytes) {
+              final buf = carry.takeBytes();
+              var off = 0;
+              while (off + fileChunkBytes <= buf.length) {
+                final slice = Uint8List.sublistView(
+                  buf,
+                  off,
+                  off + fileChunkBytes,
+                );
+                await send({
+                  'type': 'fs.downloadChunk',
+                  if (reqId.isNotEmpty) 'reqId': reqId,
+                  'payload': {
+                    'transferId': tid,
+                    'name': name,
+                    'size': len,
+                    'index': idx++,
+                    'dataB64': base64Encode(slice),
+                  },
+                });
+                off += fileChunkBytes;
+              }
+              if (off < buf.length) {
+                carry.add(Uint8List.sublistView(buf, off));
+              }
+            }
+          }
+          if (carry.isNotEmpty) {
+            final rem = carry.takeBytes();
             await send({
               'type': 'fs.downloadChunk',
               if (reqId.isNotEmpty) 'reqId': reqId,
               'payload': {
-                'transferId': reqId,
+                'transferId': tid,
                 'name': name,
-                'size': bytes.length,
+                'size': len,
                 'index': idx++,
-                'dataB64': base64Encode(slice),
+                'dataB64': base64Encode(rem),
               },
             });
           }
-          final digestHex = await sha256Hex(bytes);
+          final digestHex = await sha256HexStream(file.openRead());
           await send({
             'type': 'fs.downloadEnd',
             if (reqId.isNotEmpty) 'reqId': reqId,
             'payload': {
-              'transferId': reqId,
+              'transferId': tid,
               'name': name,
-              'size': bytes.length,
+              'size': len,
               'sha256': digestHex,
             },
           });
@@ -309,22 +378,25 @@ class SandboxedFileJail {
               .split('/')
               .last
               .trim();
-          if (rawName.isEmpty || rawName == '.' || rawName == '..') {
+          if (rawName.isEmpty ||
+              rawName == '.' ||
+              rawName == '..' ||
+              rawName.startsWith('.pulsedesk-up-')) {
             rawName = 'upload.bin';
           }
+          var tid = (payload['transferId'] ?? '').toString().trim();
+          if (tid.isEmpty) tid = reqId;
           final declaredSize = (payload['size'] is num)
               ? (payload['size'] as num).toInt()
               : 0;
           if (declaredSize > maxFileBytes) {
-            await sendErr('文件超过 50 MB 上限');
+            await sendErr('文件超过 50 MB 上限', transferId: tid);
             return;
           }
           final target = resolveSafe('$dir/$rawName');
           await Directory(dir).create(recursive: true);
           final tmpPath = '$dir/.pulsedesk-up-${randomHex(6)}.tmp';
           final sink = File(tmpPath).openWrite();
-          var tid = (payload['transferId'] ?? '').toString().trim();
-          if (tid.isEmpty) tid = reqId;
           _uploads[tid] = _ActiveUploadState(
             tmpPath: tmpPath,
             targetPath: target,
@@ -349,11 +421,10 @@ class SandboxedFileJail {
             try {
               await File(u.tmpPath).delete();
             } catch (_) {}
-            await sendErr('文件超过 50 MB 上限，已中止上传');
+            await sendErr('文件超过 50 MB 上限，已中止上传', transferId: tid);
             return;
           }
           u.sink.add(chunk);
-          u.bytes.add(chunk);
           u.total += chunk.length;
           break;
 
@@ -361,12 +432,12 @@ class SandboxedFileJail {
           final tid = (payload['transferId'] ?? '').toString();
           final u = _uploads.remove(tid);
           if (u == null) {
-            await sendErr('上传会话不存在');
+            await sendErr('上传会话不存在', transferId: tid);
             return;
           }
           await u.sink.flush();
           await u.sink.close();
-          final actualSha = await sha256Hex(u.bytes.takeBytes());
+          final actualSha = await sha256HexStream(File(u.tmpPath).openRead());
           final expectedSha = (payload['sha256'] ?? '')
               .toString()
               .trim()
@@ -375,10 +446,11 @@ class SandboxedFileJail {
             try {
               await File(u.tmpPath).delete();
             } catch (_) {}
-            await sendErr('SHA-256 校验不一致，已丢弃文件');
+            await sendErr('SHA-256 校验不一致，已丢弃文件', transferId: tid);
             return;
           }
           await File(u.tmpPath).rename(u.targetPath);
+          onChanged?.call();
           await send({
             'type': 'fs.uploadDone',
             if (reqId.isNotEmpty) 'reqId': reqId,
@@ -392,7 +464,7 @@ class SandboxedFileJail {
           break;
       }
     } catch (e) {
-      await sendErr(e.toString());
+      await sendErr(_sanitizeFsError(e));
     }
   }
 }
@@ -405,6 +477,9 @@ class _HostSessionHandle {
   final EncryptedSessionConn conn;
   final SandboxedFileJail jail;
   bool paused = false;
+  bool forceKeyframe = true;
+  int lastSentSeq = 0;
+  int lastAckSeq = 0;
   int fps = 10;
   int quality = 65;
   bool closed = false;
@@ -487,6 +562,7 @@ class MobileHostEngine extends ChangeNotifier {
   final Map<String, _HostSessionHandle> _sessions = {};
   final Map<String, _FailCounter> _fails = {};
   final List<HostActivityEntry> _activities = [];
+  List<InboxFileEntry> _inboxEntries = const [];
 
   MobileHostEngine({NativeBridge? bridge})
     : nativeBridge = bridge ?? NativeBridge();
@@ -509,6 +585,7 @@ class MobileHostEngine extends ChangeNotifier {
   RendezvousClient? get standbyRendezvous => _standbyRc;
 
   List<HostActivityEntry> get activities => List.unmodifiable(_activities);
+  List<InboxFileEntry> get inboxEntries => _inboxEntries;
 
   List<ActiveIncomingSessionInfo> get activeSessions => _sessions.values
       .map(
@@ -521,12 +598,48 @@ class MobileHostEngine extends ChangeNotifier {
       )
       .toList();
 
+  Future<void> refreshInboxEntries() async {
+    if (_disposed) return;
+    try {
+      final dir = Directory(sharedFilesDir);
+      if (!await dir.exists()) {
+        _inboxEntries = const [];
+        _safeNotify();
+        return;
+      }
+      final list = <InboxFileEntry>[];
+      await for (final entity in dir.list(followLinks: false)) {
+        final name = entity.uri.pathSegments
+            .where((s) => s.isNotEmpty)
+            .lastOrNull;
+        if (name == null || name.startsWith('.pulsedesk-up-')) continue;
+        final stat = await entity.stat();
+        final isDir = stat.type == FileSystemEntityType.directory;
+        list.add(
+          InboxFileEntry(
+            name: name,
+            path: entity.absolute.path,
+            isDir: isDir,
+            sizeBytes: isDir ? 0 : stat.size,
+          ),
+        );
+      }
+      list.sort((a, b) {
+        if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+      _inboxEntries = List<InboxFileEntry>.unmodifiable(list);
+      _safeNotify();
+    } catch (_) {}
+  }
+
   Future<void> initialize() async {
     if (_initialized) return;
     _platformStatus = await nativeBridge.getPlatformStatus();
     storageDir = _platformStatus.storageDir;
     sharedFilesDir = '$storageDir/shared_files';
     await SandboxedFileJail(sharedFilesDir).ensureInitialized();
+    await refreshInboxEntries();
 
     identity = await DeviceIdentity.loadOrCreate(storageDir);
     configStore = MobileConfigStore(storageDir);
@@ -664,16 +777,17 @@ class MobileHostEngine extends ChangeNotifier {
     if (viewOnly != null) _viewOnly = viewOnly;
     if (paused != null) _paused = paused;
     for (final s in _sessions.values) {
+      final sessViewOnly = _viewOnly || s.mode == 'view';
       unawaited(
         s.conn.writeJson({
           'type': 'host.updateCaps',
           'payload': {
-            'viewOnly': _viewOnly,
+            'viewOnly': sessViewOnly,
             'capabilities': {
               'terminal': false,
               'tunnel': false,
               'files': true,
-              'control': !_viewOnly,
+              'control': !sessViewOnly,
             },
           },
         }).catchError((_) {}),
@@ -762,12 +876,16 @@ class MobileHostEngine extends ChangeNotifier {
   }
 
   void _recordFail(String remoteKey) {
+    final now = DateTime.now();
+    if (_fails.length > 512) {
+      _fails.removeWhere((_, entry) => now.isAfter(entry.until));
+    }
     final f = _fails.putIfAbsent(remoteKey, _FailCounter.new);
-    if (DateTime.now().isAfter(f.until)) {
+    if (now.isAfter(f.until)) {
       f.count = 0;
     }
     f.count++;
-    f.until = DateTime.now().add(const Duration(minutes: 5));
+    f.until = now.add(const Duration(minutes: 5));
   }
 
   Future<void> _handleIncoming(
@@ -796,6 +914,7 @@ class MobileHostEngine extends ChangeNotifier {
         raw,
         transport: transport,
         preferPrimary: fromPrimary,
+        peerIpOverride: push.fromIp,
       );
     } catch (_) {}
   }
@@ -804,8 +923,12 @@ class MobileHostEngine extends ChangeNotifier {
     ByteStreamConn raw, {
     required String transport,
     required bool preferPrimary,
+    String? peerIpOverride,
   }) async {
-    final remoteIp = raw.remoteLabel.split(':').first;
+    final remoteIp =
+        (peerIpOverride != null && peerIpOverride.trim().isNotEmpty)
+        ? peerIpOverride.trim()
+        : (raw.peerIp.isNotEmpty ? raw.peerIp : 'relay-peer');
     final (primCert, altCerts) = _collectServerCerts(preferPrimary);
     final passSalt = randomBytes(16);
 
@@ -907,7 +1030,10 @@ class MobileHostEngine extends ChangeNotifier {
     _fails.remove(remoteIp);
     await refreshPlatformStatus();
 
-    final jail = SandboxedFileJail(sharedFilesDir);
+    final jail = SandboxedFileJail(
+      sharedFilesDir,
+      onChanged: () => unawaited(refreshInboxEntries()),
+    );
     await jail.ensureInitialized();
 
     final sess = _HostSessionHandle(
@@ -973,6 +1099,17 @@ class MobileHostEngine extends ChangeNotifier {
           sess.paused = true;
         } else if (type == 'desktop.resume') {
           sess.paused = false;
+          sess.forceKeyframe = true;
+        } else if (type == 'desktop.keyframe') {
+          sess.paused = false;
+          sess.forceKeyframe = true;
+        } else if (type == 'desktop.ack') {
+          final ack = (payload['seq'] is num)
+              ? (payload['seq'] as num).toInt()
+              : 0;
+          if (ack > sess.lastAckSeq) {
+            sess.lastAckSeq = ack;
+          }
         } else if (type == 'desktop.config') {
           final f = (payload['fps'] is num)
               ? (payload['fps'] as num).toInt()
@@ -982,6 +1119,7 @@ class MobileHostEngine extends ChangeNotifier {
               : 0;
           if (f >= 1 && f <= 30) sess.fps = f;
           if (q >= 25 && q <= 95) sess.quality = q;
+          sess.forceKeyframe = true;
         } else if (type == 'input.mouse' && canCtrl) {
           await nativeBridge.injectTouch(
             op: (payload['op'] ?? 'click').toString(),
@@ -1045,9 +1183,22 @@ class MobileHostEngine extends ChangeNotifier {
     var seq = 0;
     var hadErr = false;
     DateTime? lastStatusPush;
+    Uint8List? lastBytes;
+    var lastW = 0;
+    var lastH = 0;
+    var lastSendTime = DateTime.fromMillisecondsSinceEpoch(0);
+    final iterSw = Stopwatch();
 
     while (!sess.closed) {
-      if (!sess.paused) {
+      iterSw.reset();
+      iterSw.start();
+
+      final inFlight = sess.lastSentSeq - sess.lastAckSeq;
+      final ackStalled =
+          DateTime.now().difference(lastSendTime) >
+          const Duration(milliseconds: 1200);
+
+      if (!sess.paused && (inFlight < 3 || sess.forceKeyframe || ackStalled)) {
         final frame = await nativeBridge.captureFrameJpeg(sess.quality);
         if (frame == null || frame.jpegBytes.isEmpty) {
           hadErr = true;
@@ -1085,24 +1236,46 @@ class MobileHostEngine extends ChangeNotifier {
               return;
             }
           }
-          seq++;
-          final packed = packScreenFrame(
-            frameType: frameTypeJpeg,
-            width: frame.width,
-            height: frame.height,
-            seq: seq,
-            payload: frame.jpegBytes,
-          );
-          try {
-            await sess.conn.writeFrame(msgScreenFrame, packed);
-          } catch (_) {
-            return;
+
+          final now = DateTime.now();
+          final isDuplicate =
+              !sess.forceKeyframe &&
+              lastBytes != null &&
+              frame.width == lastW &&
+              frame.height == lastH &&
+              now.difference(lastSendTime) <
+                  const Duration(milliseconds: 1500) &&
+              _bytesEqual(lastBytes, frame.jpegBytes);
+
+          if (!isDuplicate) {
+            seq++;
+            sess.lastSentSeq = seq;
+            sess.forceKeyframe = false;
+            lastSendTime = now;
+            lastBytes = frame.jpegBytes;
+            lastW = frame.width;
+            lastH = frame.height;
+
+            final packed = packScreenFrame(
+              frameType: frameTypeJpeg,
+              width: frame.width,
+              height: frame.height,
+              seq: seq,
+              payload: frame.jpegBytes,
+            );
+            try {
+              await sess.conn.writeFrame(msgScreenFrame, packed);
+            } catch (_) {
+              return;
+            }
           }
         }
       }
 
-      final delayMs = (1000 / sess.fps.clamp(1, 30)).round();
-      await Future<void>.delayed(Duration(milliseconds: delayMs));
+      iterSw.stop();
+      final targetMs = (1000 / sess.fps.clamp(1, 30)).round();
+      final remainMs = (targetMs - iterSw.elapsedMilliseconds).clamp(12, 1000);
+      await Future<void>.delayed(Duration(milliseconds: remainMs));
     }
   }
 

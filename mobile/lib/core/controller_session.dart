@@ -40,9 +40,12 @@ class _DownloadWaiter {
   final Completer<({String name, Uint8List bytes, String sha256})> completer;
   final BytesBuilder builder = BytesBuilder(copy: false);
   String name = 'download.bin';
+  int totalBytes = 0;
 
   _DownloadWaiter(this.completer);
 }
+
+const int _maxTerminalChars = 65536;
 
 bool _shouldTrySecondaryNode(ConnectRes? res, Object err) {
   if (res != null) {
@@ -55,6 +58,7 @@ bool _shouldTrySecondaryNode(ConnectRes? res, Object err) {
       s.contains('未在线') ||
       s.contains('不存在') ||
       s.contains('未连接') ||
+      s.contains('已断开') ||
       s.contains('超时') ||
       s.contains('offline') ||
       s.contains('not found');
@@ -80,7 +84,7 @@ class MobileControllerSession extends ChangeNotifier {
   String _desktopStatusError = '';
   bool _closed = false;
   String _closedReason = '';
-  final StringBuffer _terminalBuffer = StringBuffer();
+  String _terminalOutput = '';
 
   final Map<String, Completer<Map<String, dynamic>>> _pendingReq = {};
   final Map<String, _DownloadWaiter> _pendingDownloads = {};
@@ -115,7 +119,7 @@ class MobileControllerSession extends ChangeNotifier {
   String get desktopStatusError => _desktopStatusError;
   bool get isClosed => _closed;
   String get closedReason => _closedReason;
-  String get terminalOutput => _terminalBuffer.toString();
+  String get terminalOutput => _terminalOutput;
 
   String get remoteHostname => (hostInfo['hostname'] ?? targetId).toString();
   String get remoteOs => (hostInfo['os'] ?? 'remote').toString();
@@ -287,6 +291,20 @@ class MobileControllerSession extends ChangeNotifier {
     }
   }
 
+  String _resolveDownloadKey(String reqId, Map<String, dynamic> payload) {
+    if (reqId.isNotEmpty && _pendingDownloads.containsKey(reqId)) {
+      return reqId;
+    }
+    final tid = (payload['transferId'] ?? '').toString();
+    if (tid.isNotEmpty && _pendingDownloads.containsKey(tid)) {
+      return tid;
+    }
+    if (_pendingDownloads.length == 1) {
+      return _pendingDownloads.keys.first;
+    }
+    return reqId;
+  }
+
   Future<void> _readLoop() async {
     var reason = '远程连接已断开';
     try {
@@ -295,7 +313,7 @@ class MobileControllerSession extends ChangeNotifier {
         if (wf.msgType == msgScreenFrame) {
           try {
             final frame = unpackScreenFrame(wf.payload);
-            _latestImageBytes = Uint8List.fromList(frame.imageBytes);
+            _latestImageBytes = frame.imageBytes;
             _remoteWidth = frame.width;
             _remoteHeight = frame.height;
             _desktopStatusError = '';
@@ -308,6 +326,14 @@ class MobileControllerSession extends ChangeNotifier {
               _framesInWindow = 0;
               _fpsWindowStart = DateTime.now();
             }
+            unawaited(
+              _econn
+                  .writeJson({
+                    'type': 'desktop.ack',
+                    'payload': {'seq': frame.seq},
+                  })
+                  .catchError((_) {}),
+            );
             _safeNotify();
           } catch (_) {}
           continue;
@@ -363,25 +389,42 @@ class MobileControllerSession extends ChangeNotifier {
         if (type == 'term.data') {
           final data = (payload['data'] ?? '').toString();
           if (data.isNotEmpty) {
-            _terminalBuffer.write(data);
+            final combined = _terminalOutput + data;
+            _terminalOutput = combined.length > _maxTerminalChars
+                ? combined.substring(combined.length - _maxTerminalChars)
+                : combined;
             _safeNotify();
           }
           continue;
         }
 
         if (type == 'fs.downloadChunk') {
-          final dl = _pendingDownloads[reqId];
+          final dlKey = _resolveDownloadKey(reqId, payload);
+          final dl = _pendingDownloads[dlKey];
           if (dl != null) {
             final name = (payload['name'] ?? '').toString();
             if (name.isNotEmpty) dl.name = name;
             final chunk = decodeBase64Nullable(payload['dataB64']);
-            if (chunk != null) dl.builder.add(chunk);
+            if (chunk != null) {
+              if (dl.totalBytes + chunk.length > maxFileBytes) {
+                _pendingDownloads.remove(dlKey);
+                if (!dl.completer.isCompleted) {
+                  dl.completer.completeError(
+                    StateError('下载文件超过 50 MB 安全内存上限'),
+                  );
+                }
+              } else {
+                dl.totalBytes += chunk.length;
+                dl.builder.add(chunk);
+              }
+            }
           }
           continue;
         }
 
         if (type == 'fs.downloadEnd') {
-          final dl = _pendingDownloads.remove(reqId);
+          final dlKey = _resolveDownloadKey(reqId, payload);
+          final dl = _pendingDownloads.remove(dlKey);
           if (dl != null && !dl.completer.isCompleted) {
             dl.completer.complete((
               name: (payload['name'] ?? dl.name).toString(),
@@ -392,14 +435,17 @@ class MobileControllerSession extends ChangeNotifier {
           continue;
         }
 
-        if (type == 'fs.error' && _pendingDownloads.containsKey(reqId)) {
-          final dl = _pendingDownloads.remove(reqId)!;
-          if (!dl.completer.isCompleted) {
-            dl.completer.completeError(
-              StateError((payload['message'] ?? '文件传输失败').toString()),
-            );
+        if (type == 'fs.error') {
+          final dlKey = _resolveDownloadKey(reqId, payload);
+          if (_pendingDownloads.containsKey(dlKey)) {
+            final dl = _pendingDownloads.remove(dlKey)!;
+            if (!dl.completer.isCompleted) {
+              dl.completer.completeError(
+                StateError((payload['message'] ?? '文件传输失败').toString()),
+              );
+            }
+            continue;
           }
-          continue;
         }
 
         if (reqId.isNotEmpty && _pendingReq.containsKey(reqId)) {
@@ -427,14 +473,18 @@ class MobileControllerSession extends ChangeNotifier {
     }
   }
 
-  Future<void> sendPing() async {
+  Future<void> _sendQuiet(Map<String, dynamic> msg) async {
     if (_closed) return;
     try {
-      await _econn.writeJson({
-        'type': 'ping',
-        'payload': {'ts': DateTime.now().millisecondsSinceEpoch},
-      });
+      await _econn.writeJson(msg);
     } catch (_) {}
+  }
+
+  Future<void> sendPing() {
+    return _sendQuiet({
+      'type': 'ping',
+      'payload': {'ts': DateTime.now().millisecondsSinceEpoch},
+    });
   }
 
   Future<void> sendMouse({
@@ -445,7 +495,7 @@ class MobileControllerSession extends ChangeNotifier {
     double deltaY = 0,
   }) async {
     if (_closed || viewOnly) return;
-    await _econn.writeJson({
+    await _sendQuiet({
       'type': 'input.mouse',
       'payload': {
         'op': op,
@@ -463,7 +513,7 @@ class MobileControllerSession extends ChangeNotifier {
     String text = '',
   }) async {
     if (_closed || viewOnly) return;
-    await _econn.writeJson({
+    await _sendQuiet({
       'type': 'input.key',
       'payload': {'op': op, 'key': key, 'text': text},
     });
@@ -471,7 +521,7 @@ class MobileControllerSession extends ChangeNotifier {
 
   Future<void> sendText(String text) async {
     if (_closed || viewOnly || text.isEmpty) return;
-    await _econn.writeJson({
+    await _sendQuiet({
       'type': 'input.text',
       'payload': {'text': text},
     });
@@ -479,7 +529,7 @@ class MobileControllerSession extends ChangeNotifier {
 
   Future<void> sendShortcut(String action) async {
     if (_closed || viewOnly) return;
-    await _econn.writeJson({
+    await _sendQuiet({
       'type': 'input.shortcut',
       'payload': {'action': action},
     });
@@ -487,7 +537,7 @@ class MobileControllerSession extends ChangeNotifier {
 
   Future<void> sendClipboard(String text) async {
     if (_closed || viewOnly) return;
-    await _econn.writeJson({
+    await _sendQuiet({
       'type': 'clipboard.set',
       'reqId': 'clip-${randomHex(4)}',
       'payload': {'text': text},
@@ -495,16 +545,22 @@ class MobileControllerSession extends ChangeNotifier {
   }
 
   Future<void> setStreamConfig({required int fps, required int quality}) async {
-    if (_closed) return;
-    await _econn.writeJson({
+    await _sendQuiet({
       'type': 'desktop.config',
       'payload': {'fps': fps, 'quality': quality},
     });
   }
 
+  Future<void> resumeDesktop() async {
+    await _sendQuiet({
+      'type': 'desktop.resume',
+      'payload': <String, dynamic>{},
+    });
+  }
+
   Future<void> requestKeyframe() async {
-    if (_closed) return;
-    await _econn.writeJson({
+    await resumeDesktop();
+    await _sendQuiet({
       'type': 'desktop.keyframe',
       'payload': <String, dynamic>{},
     });
@@ -573,6 +629,7 @@ class MobileControllerSession extends ChangeNotifier {
       'size': bytes.length,
     });
 
+    var chunkIdx = 0;
     for (var off = 0; off < bytes.length; off += fileChunkBytes) {
       final end = (off + fileChunkBytes < bytes.length)
           ? off + fileChunkBytes
@@ -585,6 +642,10 @@ class MobileControllerSession extends ChangeNotifier {
           'dataB64': base64Encode(slice),
         },
       });
+      chunkIdx++;
+      if (chunkIdx % 8 == 0) {
+        await Future<void>.delayed(Duration.zero);
+      }
     }
 
     final expectedSha = await sha256Hex(bytes);
@@ -644,8 +705,7 @@ class MobileControllerSession extends ChangeNotifier {
   }
 
   Future<void> openTerminal([String termId = 'default']) async {
-    if (_closed) return;
-    await _econn.writeJson({
+    await _sendQuiet({
       'type': 'term.open',
       'payload': {'termId': termId},
     });
@@ -656,14 +716,14 @@ class MobileControllerSession extends ChangeNotifier {
     String termId = 'default',
   }) async {
     if (_closed || input.isEmpty) return;
-    await _econn.writeJson({
+    await _sendQuiet({
       'type': 'term.input',
       'payload': {'termId': termId, 'data': input},
     });
   }
 
   void clearTerminalBuffer() {
-    _terminalBuffer.clear();
+    _terminalOutput = '';
     _safeNotify();
   }
 

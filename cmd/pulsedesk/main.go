@@ -16,7 +16,7 @@ import (
 
 // Optionally baked at build time via -ldflags
 var (
-	version             = "1.2.0"
+	version             = "1.2.1"
 	defaultServer       = ""
 	defaultRelay        = ""
 	defaultKey          = ""

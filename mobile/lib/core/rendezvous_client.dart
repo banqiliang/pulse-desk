@@ -109,9 +109,16 @@ String resolveRelayAddr({
     if (hp != null) return '${hp.host}:${hp.port}';
   }
   if (srvRel.isNotEmpty && isWebSocketEndpoint(srvRel)) {
+    if (isWebSocketEndpoint(idSrv)) {
+      final idHost = Uri.tryParse(idSrv)?.host.toLowerCase() ?? '';
+      final relHost = Uri.tryParse(srvRel)?.host.toLowerCase() ?? '';
+      if (idHost.isNotEmpty && relHost != idHost) {
+        return resolveWsEndpoint(idSrv, '/ws/hbbr');
+      }
+    }
     return resolveWsEndpoint(srvRel, '/ws/hbbr');
   }
-  if (isWebSocketEndpoint(idSrv) && srvRel.isEmpty) {
+  if (isWebSocketEndpoint(idSrv)) {
     return resolveWsEndpoint(idSrv, '/ws/hbbr');
   }
 
@@ -287,6 +294,8 @@ class RendezvousClient {
 
   Completer<List<bool>>? _pendingOnline;
   Completer<ConnectRes>? _pendingConnect;
+  Future<void> _onlineChain = Future<void>.value();
+  Future<void> _connectChain = Future<void>.value();
 
   RendezvousClient({
     required this.identity,
@@ -302,6 +311,19 @@ class RendezvousClient {
   String get natType => _natType;
   String get lastError => _lastError;
   Uint8List? get signedCert => _signedCert;
+
+  void _failPending(String reason) {
+    final pOn = _pendingOnline;
+    _pendingOnline = null;
+    if (pOn != null && !pOn.isCompleted) {
+      pOn.completeError(StateError(reason));
+    }
+    final pConn = _pendingConnect;
+    _pendingConnect = null;
+    if (pConn != null && !pConn.isCompleted) {
+      pConn.completeError(StateError(reason));
+    }
+  }
 
   void start(String server, String relay, String key) {
     stop();
@@ -327,6 +349,7 @@ class RendezvousClient {
     final c = _conn;
     _conn = null;
     _connected = false;
+    _failPending('信令客户端已停止');
     if (c != null) {
       unawaited(c.close());
     }
@@ -363,31 +386,33 @@ class RendezvousClient {
     final hp = parseServerHostPort(_server, 21116);
     if (hp == null || hp.host.isEmpty) return;
 
-    Future<void> sendBeat() async {
-      RawDatagramSocket? udp;
-      try {
-        final addrs = await InternetAddress.lookup(hp.host);
-        if (addrs.isEmpty) return;
-        udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-        final payload = utf8.encode(
-          jsonEncode({
-            'type': 'register',
-            'id': identity.id,
-            'key': _key,
-          }),
-        );
-        udp.send(payload, addrs.first, hp.port);
-      } catch (_) {
-      } finally {
-        udp?.close();
+    RawDatagramSocket? udp;
+    try {
+      udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      Future<void> sendBeat() async {
+        try {
+          final addrs = await InternetAddress.lookup(hp.host);
+          if (addrs.isEmpty || _generation != gen) return;
+          final payload = utf8.encode(
+            jsonEncode({
+              'type': 'register',
+              'id': identity.id,
+              'key': _key,
+            }),
+          );
+          udp?.send(payload, addrs.first, hp.port);
+        } catch (_) {}
       }
-    }
 
-    await sendBeat();
-    while (_generation == gen) {
-      await Future<void>.delayed(const Duration(seconds: 12));
-      if (_generation != gen) return;
       await sendBeat();
+      while (_generation == gen) {
+        await Future<void>.delayed(const Duration(seconds: 12));
+        if (_generation != gen) return;
+        await sendBeat();
+      }
+    } catch (_) {
+    } finally {
+      udp?.close();
     }
   }
 
@@ -443,6 +468,7 @@ class RendezvousClient {
 
       _conn = conn;
       DateTime? subscribedAt;
+      var wasSubscribed = false;
       final hbTimer = Timer.periodic(const Duration(seconds: 12), (_) {
         if (_generation != gen || _conn != conn) return;
         _send({'type': 'peer.heartbeat', 'payload': <String, dynamic>{}})
@@ -464,6 +490,7 @@ class RendezvousClient {
             case 'peer.subscribe.res':
               if (payload['ok'] == true) {
                 subscribedAt = DateTime.now();
+                wasSubscribed = true;
                 final cert = decodeBase64Nullable(payload['signedCert']);
                 _setStatus(true, nat, cert, '');
               } else {
@@ -508,6 +535,7 @@ class RendezvousClient {
         // Loop broke on read timeout or socket closure; reconnect below.
       } finally {
         hbTimer.cancel();
+        _failPending('信令连接已断开');
         await conn.close();
         if (_conn == conn) {
           _conn = null;
@@ -520,8 +548,8 @@ class RendezvousClient {
           subscribedAt != null &&
           DateTime.now().difference(subscribedAt) >=
               const Duration(seconds: 45);
-      if (!wasLongLived) {
-        onStatus?.call(false, nat, null, '与信令服务器连接断开，正在重连...');
+      if (wasSubscribed) {
+        _setStatus(false, nat, null, wasLongLived ? '' : '与信令服务器连接断开，正在重连...');
       }
       await Future<void>.delayed(
         wasLongLived
@@ -531,51 +559,65 @@ class RendezvousClient {
     }
   }
 
-  Future<List<bool>> onlineQuery(List<String> ids) async {
-    if (ids.isEmpty) return const [];
+  Future<List<bool>> onlineQuery(List<String> ids) {
+    if (ids.isEmpty) return Future<List<bool>>.value(const []);
     final completer = Completer<List<bool>>();
-    _pendingOnline = completer;
-    try {
-      await _send({
-        'type': 'online.query',
-        'payload': {
-          'ids': ids,
-          'serverKey': _key,
-        },
-      });
-      return await completer.future.timeout(const Duration(seconds: 5));
-    } finally {
-      if (_pendingOnline == completer) {
-        _pendingOnline = null;
+    _onlineChain = _onlineChain.then((_) async {
+      final resWaiter = Completer<List<bool>>();
+      _pendingOnline = resWaiter;
+      try {
+        await _send({
+          'type': 'online.query',
+          'payload': {
+            'ids': ids,
+            'serverKey': _key,
+          },
+        });
+        completer.complete(
+          await resWaiter.future.timeout(const Duration(seconds: 5)),
+        );
+      } catch (e, st) {
+        completer.completeError(e, st);
+      } finally {
+        if (_pendingOnline == resWaiter) {
+          _pendingOnline = null;
+        }
       }
-    }
+    });
+    return completer.future;
   }
 
-  Future<ConnectRes> requestConnect(String targetId, bool forceRelay) async {
+  Future<ConnectRes> requestConnect(String targetId, bool forceRelay) {
     final completer = Completer<ConnectRes>();
-    _pendingConnect = completer;
-    try {
-      await _send({
-        'type': 'connect.request',
-        'payload': {
-          'targetId': normalizeId(targetId),
-          'serverKey': _key,
-          'requesterNatType': _natType,
-          'forceRelay': forceRelay,
-        },
-      });
-      final res = await completer.future.timeout(const Duration(seconds: 8));
-      if (!res.ok) {
-        throw ConnectResException(
-          res,
-          res.error.isNotEmpty ? res.error : '连接请求被拒绝',
-        );
+    _connectChain = _connectChain.then((_) async {
+      final resWaiter = Completer<ConnectRes>();
+      _pendingConnect = resWaiter;
+      try {
+        await _send({
+          'type': 'connect.request',
+          'payload': {
+            'targetId': normalizeId(targetId),
+            'serverKey': _key,
+            'requesterNatType': _natType,
+            'forceRelay': forceRelay,
+          },
+        });
+        final res = await resWaiter.future.timeout(const Duration(seconds: 8));
+        if (!res.ok) {
+          throw ConnectResException(
+            res,
+            res.error.isNotEmpty ? res.error : '连接请求被拒绝',
+          );
+        }
+        completer.complete(res);
+      } catch (e, st) {
+        completer.completeError(e, st);
+      } finally {
+        if (_pendingConnect == resWaiter) {
+          _pendingConnect = null;
+        }
       }
-      return res;
-    } finally {
-      if (_pendingConnect == completer) {
-        _pendingConnect = null;
-      }
-    }
+    });
+    return completer.future;
   }
 }

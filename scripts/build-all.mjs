@@ -7,7 +7,7 @@ const ROOT = path.resolve(import.meta.dirname, "..");
 const DIST = path.join(ROOT, "dist");
 const STAGE = path.join(DIST, "_stage");
 
-const VERSION = process.env.PULSEDESK_VERSION || "1.2.0";
+const VERSION = process.env.PULSEDESK_VERSION || "1.2.1";
 const BAKED_SERVER = process.env.PULSEDESK_SERVER || "";
 const BAKED_RELAY = process.env.PULSEDESK_RELAY || "";
 const BAKED_KEY = process.env.PULSEDESK_KEY || "";

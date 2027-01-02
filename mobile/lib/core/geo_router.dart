@@ -192,15 +192,25 @@ class MobileConfigStore {
     } catch (_) {}
   }
 
-  Future<void> save(MobileClientConfig next) async {
+  Future<void> _saveChain = Future<void>.value();
+
+  Future<void> save(MobileClientConfig next) {
     _cfg = next;
-    final dir = Directory(storageDir);
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
-    }
-    await _file.writeAsString(
-      const JsonEncoder.withIndent('  ').convert(_cfg.toJson()),
-    );
+    final snapshot = _cfg.toJson();
+    final op = _saveChain.then((_) async {
+      final dir = Directory(storageDir);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final tmp = File('$storageDir/config.json.tmp.${randomHex(4)}');
+      await tmp.writeAsString(
+        const JsonEncoder.withIndent('  ').convert(snapshot),
+        flush: true,
+      );
+      await tmp.rename(_file.path);
+    });
+    _saveChain = op.catchError((_) {});
+    return op;
   }
 
   Future<void> upsertFavorite(String rawId, String alias) async {
@@ -385,14 +395,25 @@ Future<_GeoProbeResult> _probeTcpServerGeo(
   if (hp == null || hp.host.isEmpty || hp.port <= 1) {
     return _GeoProbeResult(source: source);
   }
+  final sw = Stopwatch()..start();
+  final natTimeout = Duration(
+    milliseconds: (timeout.inMilliseconds * 0.6).round().clamp(400, 1100),
+  );
   ByteStreamConn? conn;
   try {
     conn = await ByteStreamConn.connectTcp(
       hp.host,
       hp.port - 1,
-      timeout: timeout,
+      timeout: natTimeout,
     );
-    final nr = await conn.readJsonFrame(maxSignalingFrame, timeout: timeout);
+    final remMs = (timeout.inMilliseconds - sw.elapsedMilliseconds).clamp(
+      250,
+      1200,
+    );
+    final nr = await conn.readJsonFrame(
+      maxSignalingFrame,
+      timeout: Duration(milliseconds: remMs),
+    );
     final obsIp = (nr['observedIp'] ?? '').toString().trim();
     return _GeoProbeResult(
       source: source,
@@ -401,9 +422,16 @@ Future<_GeoProbeResult> _probeTcpServerGeo(
       isPublic: _isPublicIpString(obsIp),
     );
   } catch (_) {
-    // Fallback TCP reachability check against main hbbs port
+    final remMs = timeout.inMilliseconds - sw.elapsedMilliseconds;
+    if (remMs < 200) {
+      return _GeoProbeResult(source: source);
+    }
     try {
-      final sock = await Socket.connect(hp.host, hp.port, timeout: timeout);
+      final sock = await Socket.connect(
+        hp.host,
+        hp.port,
+        timeout: Duration(milliseconds: remMs.clamp(200, 1000)),
+      );
       sock.destroy();
       return _GeoProbeResult(source: source, reachable: true);
     } catch (_) {
@@ -415,11 +443,6 @@ Future<_GeoProbeResult> _probeTcpServerGeo(
 }
 
 bool _isMainlandTimezone() {
-  final now = DateTime.now();
-  final tzName = now.timeZoneName.toUpperCase();
-  if (tzName == 'CST' && now.timeZoneOffset.inHours == 8) {
-    return true;
-  }
   final envTz = (Platform.environment['TZ'] ?? '').trim();
   if (const {
     'Asia/Shanghai',
@@ -430,11 +453,23 @@ bool _isMainlandTimezone() {
   }.contains(envTz)) {
     return true;
   }
-  if (now.timeZoneOffset.inHours == 8) {
-    final locale = Platform.localeName.toLowerCase();
-    if (locale.contains('zh_cn') || locale.contains('zh-cn') || locale.contains('hans_cn')) {
-      return true;
-    }
+  final now = DateTime.now();
+  if (now.timeZoneOffset.inHours != 8) {
+    return false;
+  }
+  final locale = Platform.localeName.toLowerCase();
+  if (locale.contains('zh_cn') ||
+      locale.contains('zh-cn') ||
+      locale.contains('hans_cn')) {
+    return true;
+  }
+  final tzName = now.timeZoneName.toUpperCase();
+  if (tzName == 'CST' &&
+      !locale.contains('zh_tw') &&
+      !locale.contains('zh-tw') &&
+      !locale.contains('zh_hk') &&
+      !locale.contains('zh-hk')) {
+    return true;
   }
   return false;
 }
@@ -528,7 +563,7 @@ Future<GeoDecision> resolveGeoRouting(MobileClientConfig cfg) async {
     );
   }
 
-  const probeTimeout = Duration(milliseconds: 2500);
+  const probeTimeout = Duration(milliseconds: 1800);
   final gFuture = isWebSocketEndpoint(globalEp.idServer)
       ? _probeCloudGeoHttp('global', globalEp.idServer, probeTimeout)
       : _probeTcpServerGeo('global', globalEp.idServer, probeTimeout);

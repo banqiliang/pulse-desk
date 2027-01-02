@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pulsedesk/internal/protocol"
@@ -42,6 +43,10 @@ type CloudServer struct {
 	httpSrv  *http.Server
 	ln       net.Listener
 	stopOnce sync.Once
+
+	bridgeTotal atomic.Int64
+	bridgeMu    sync.Mutex
+	bridgeByIP  map[string]int
 }
 
 func NewCloudServer(cfg CloudConfig) (*CloudServer, error) {
@@ -49,7 +54,7 @@ func NewCloudServer(cfg CloudConfig) (*CloudServer, error) {
 		cfg.Port = 8080
 	}
 	if cfg.Version == "" {
-		cfg.Version = "1.2.0"
+		cfg.Version = "1.2.1"
 	}
 	if cfg.RegionLabel == "" {
 		cfg.RegionLabel = "global"
@@ -77,9 +82,10 @@ func NewCloudServer(cfg CloudConfig) (*CloudServer, error) {
 	})
 
 	cs := &CloudServer{
-		cfg:  cfg,
-		hbbs: hbbs,
-		hbbr: hbbr,
+		cfg:        cfg,
+		hbbs:       hbbs,
+		hbbr:       hbbr,
+		bridgeByIP: make(map[string]int),
 	}
 	cs.httpSrv = &http.Server{
 		Handler:           cs.Handler(),
@@ -158,6 +164,16 @@ func extractClientEndpoint(r *http.Request) (ip string, port int) {
 		remoteIP = strings.TrimSpace(r.RemoteAddr)
 	}
 
+	// Only trust forwarded proxy headers when the immediate socket peer is a trusted
+	// reverse-proxy / private / loopback / CGNAT / link-local hop (e.g. Cloud Run GFE).
+	_, remoteIsDirectPublic := protocol.IsMainlandChinaIP(remoteIP)
+	if remoteIsDirectPublic {
+		if addr, perr := netip.ParseAddr(remoteIP); perr == nil {
+			return addr.Unmap().String(), port
+		}
+		return remoteIP, port
+	}
+
 	var candidates []string
 	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 		for _, p := range strings.Split(xff, ",") {
@@ -180,11 +196,11 @@ func extractClientEndpoint(r *http.Request) (ip string, port int) {
 		}
 	}
 
-	// Walk right-to-left for the rightmost public global-unicast IP to resist client XFF spoofing
+	// Walk right-to-left for the rightmost public global-unicast IP (excluding RFC 6598 100.64.0.0/10 CGNAT proxy hops)
 	for i := len(candidates) - 1; i >= 0; i-- {
 		if addr, perr := netip.ParseAddr(candidates[i]); perr == nil {
 			u := addr.Unmap()
-			if u.IsGlobalUnicast() && !u.IsPrivate() && !u.IsLoopback() && !u.IsLinkLocalUnicast() && !u.IsUnspecified() {
+			if _, isPub := protocol.IsMainlandChinaIP(u.String()); isPub {
 				return u.String(), port
 			}
 		}
@@ -201,15 +217,20 @@ func extractClientEndpoint(r *http.Request) (ip string, port int) {
 	return "127.0.0.1", port
 }
 
+func sanitizeRequestHost(rawHost string) string {
+	host := strings.TrimSpace(rawHost)
+	if host == "" || len(host) > 253 || strings.ContainsAny(host, "/\\@?# \t\r\n") {
+		return "127.0.0.1:8080"
+	}
+	return host
+}
+
 func requestRelayWSURL(r *http.Request) string {
 	scheme := "ws"
 	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 		scheme = "wss"
 	}
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = "127.0.0.1:8080"
-	}
+	host := sanitizeRequestHost(r.Host)
 	return fmt.Sprintf("%s://%s/ws/hbbr", scheme, host)
 }
 
@@ -243,18 +264,27 @@ func (cs *CloudServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	snap["transport"] = "websocket"
 	snap["activeRelays"] = cs.hbbr.ActiveSessions.Load()
 	snap["relayedBytes"] = cs.hbbr.RelayedBytes.Load()
+	snap["activeBridges"] = cs.bridgeTotal.Load()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(snap)
 }
 
 func (cs *CloudServer) handleGeo(w http.ResponseWriter, r *http.Request) {
+	remoteIP, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteIP = strings.TrimSpace(r.RemoteAddr)
+	}
+	_, remoteIsDirectPublic := protocol.IsMainlandChinaIP(remoteIP)
+
 	clientIP, _ := extractClientEndpoint(r)
 	country := ""
-	for _, hdr := range []string{"X-AppEngine-Country", "CF-IPCountry", "X-Country-Code"} {
-		v := strings.ToUpper(strings.TrimSpace(r.Header.Get(hdr)))
-		if len(v) == 2 && v != "ZZ" && v != "XX" {
-			country = v
-			break
+	if !remoteIsDirectPublic {
+		for _, hdr := range []string{"X-AppEngine-Country", "CF-IPCountry", "X-Country-Code"} {
+			v := strings.ToUpper(strings.TrimSpace(r.Header.Get(hdr)))
+			if len(v) == 2 && v != "ZZ" && v != "XX" {
+				country = v
+				break
+			}
 		}
 	}
 
@@ -262,7 +292,6 @@ func (cs *CloudServer) handleGeo(w http.ResponseWriter, r *http.Request) {
 	if country == "CN" {
 		isCN = true
 	} else if country != "" {
-		// Explicit non-CN ISO country (e.g. US, HK, TW, MO, JP, SG, DE)
 		isCN = false
 	} else if !isPub {
 		country = "PRIVATE"
@@ -293,7 +322,6 @@ func (cs *CloudServer) handleWSNAT(w http.ResponseWriter, r *http.Request) {
 	override := net.JoinHostPort(clientIP, strconv.Itoa(clientPort))
 	wsConn, err := protocol.UpgradeWebSocketStream(w, r, override)
 	if err != nil {
-		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return
 	}
 	defer wsConn.Close()
@@ -302,8 +330,6 @@ func (cs *CloudServer) handleWSNAT(w http.ResponseWriter, r *http.Request) {
 	if err := protocol.WriteFrame(wsConn, protocol.MsgJSON, raw); err != nil {
 		return
 	}
-	// Wait briefly for client to read the NAT reply and close first so reverse proxies
-	// (such as Cloud Run GFE) never turn an immediate upstream close into HTTP 502.
 	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, _ = io.Copy(io.Discard, wsConn)
 }
@@ -313,7 +339,6 @@ func (cs *CloudServer) handleWSHBBS(w http.ResponseWriter, r *http.Request) {
 	override := net.JoinHostPort(clientIP, strconv.Itoa(clientPort))
 	wsConn, err := protocol.UpgradeWebSocketStream(w, r, override)
 	if err != nil {
-		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return
 	}
 	relayURL := requestRelayWSURL(r)
@@ -325,7 +350,6 @@ func (cs *CloudServer) handleWSHBBR(w http.ResponseWriter, r *http.Request) {
 	override := net.JoinHostPort(clientIP, strconv.Itoa(clientPort))
 	wsConn, err := protocol.UpgradeWebSocketStream(w, r, override)
 	if err != nil {
-		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return
 	}
 	cs.hbbr.HandleStream(wsConn, clientIP)

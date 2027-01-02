@@ -206,6 +206,7 @@ class _PulseDeskHomeShellState extends State<PulseDeskHomeShell> {
           ),
         ),
       );
+      unawaited(_eng.refreshInboxEntries());
     } catch (e) {
       if (mounted) _toast('连接失败: $e');
     } finally {
@@ -220,42 +221,52 @@ class _PulseDeskHomeShellState extends State<PulseDeskHomeShell> {
   Future<void> _promptAddFavorite() async {
     final idCtrl = TextEditingController(text: _targetIdCtrl.text);
     final aliasCtrl = TextEditingController();
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('添加常用设备到地址簿'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: idCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: '9 位设备识别码'),
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('添加常用设备到地址簿'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: idCtrl,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: '9 位设备识别码'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: aliasCtrl,
+                decoration: const InputDecoration(
+                  labelText: '备注名称 (例如：家里电脑 / 备用安卓)',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: aliasCtrl,
-              decoration: const InputDecoration(labelText: '备注名称 (例如：家里电脑 / 备用安卓)'),
+            FilledButton(
+              onPressed: () async {
+                await _eng.configStore.upsertFavorite(
+                  idCtrl.text,
+                  aliasCtrl.text,
+                );
+                if (ctx.mounted) Navigator.of(ctx).pop();
+                await _refreshFavoritesOnline();
+                if (mounted) setState(() {});
+              },
+              child: const Text('保存 (不存密码)'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              await _eng.configStore.upsertFavorite(idCtrl.text, aliasCtrl.text);
-              if (ctx.mounted) Navigator.of(ctx).pop();
-              await _refreshFavoritesOnline();
-              if (mounted) setState(() {});
-            },
-            child: const Text('保存 (不存密码)'),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      idCtrl.dispose();
+      aliasCtrl.dispose();
+    }
   }
 
   Widget _buildControllerTab() {
@@ -729,11 +740,64 @@ class _PulseDeskHomeShellState extends State<PulseDeskHomeShell> {
     );
   }
 
+  Future<void> _promptCreateInboxText() async {
+    final fnCtrl = TextEditingController(text: 'memo.txt');
+    final bodyCtrl = TextEditingController();
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('新建收发箱文本文件'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: fnCtrl,
+                decoration: const InputDecoration(labelText: '文件名'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: bodyCtrl,
+                maxLines: 4,
+                decoration: const InputDecoration(labelText: '内容'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final rawName = fnCtrl.text.trim();
+                final safeLeaf = rawName
+                    .replaceAll(RegExp(r'[\\/]+'), '_')
+                    .replaceAll('..', '_')
+                    .trim();
+                final finalLeaf =
+                    (safeLeaf.isEmpty || safeLeaf.startsWith('.pulsedesk-up-'))
+                    ? 'memo.txt'
+                    : safeLeaf;
+                final jail = SandboxedFileJail(_eng.sharedFilesDir);
+                final safeTarget = jail.resolveSafe(finalLeaf);
+                await File(safeTarget).writeAsString(bodyCtrl.text);
+                if (ctx.mounted) Navigator.of(ctx).pop();
+                await _eng.refreshInboxEntries();
+              },
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      fnCtrl.dispose();
+      bodyCtrl.dispose();
+    }
+  }
+
   Widget _buildInboxTab() {
-    final dir = Directory(_eng.sharedFilesDir);
-    final files = dir.existsSync()
-        ? dir.listSync(followLinks: false)
-        : const <FileSystemEntity>[];
+    final files = _eng.inboxEntries;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -746,7 +810,10 @@ class _PulseDeskHomeShellState extends State<PulseDeskHomeShell> {
               children: [
                 Row(
                   children: [
-                    const Icon(Icons.inventory_2_outlined, color: Color(0xFF14B8A6)),
+                    const Icon(
+                      Icons.inventory_2_outlined,
+                      color: Color(0xFF14B8A6),
+                    ),
                     const SizedBox(width: 8),
                     const Expanded(
                       child: Text(
@@ -757,51 +824,13 @@ class _PulseDeskHomeShellState extends State<PulseDeskHomeShell> {
                         ),
                       ),
                     ),
+                    IconButton(
+                      tooltip: '刷新收发箱',
+                      onPressed: () => unawaited(_eng.refreshInboxEntries()),
+                      icon: const Icon(Icons.refresh, size: 20),
+                    ),
                     TextButton.icon(
-                      onPressed: () async {
-                        final fnCtrl = TextEditingController(text: 'memo.txt');
-                        final bodyCtrl = TextEditingController();
-                        await showDialog<void>(
-                          context: context,
-                          builder: (ctx) => AlertDialog(
-                            title: const Text('新建收发箱文本文件'),
-                            content: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                TextField(
-                                  controller: fnCtrl,
-                                  decoration: const InputDecoration(labelText: '文件名'),
-                                ),
-                                const SizedBox(height: 8),
-                                TextField(
-                                  controller: bodyCtrl,
-                                  maxLines: 4,
-                                  decoration: const InputDecoration(labelText: '内容'),
-                                ),
-                              ],
-                            ),
-                            actions: [
-                              TextButton(
-                                onPressed: () => Navigator.of(ctx).pop(),
-                                child: const Text('取消'),
-                              ),
-                              FilledButton(
-                                onPressed: () async {
-                                  final name = fnCtrl.text.trim().isEmpty
-                                      ? 'memo.txt'
-                                      : fnCtrl.text.trim();
-                                  await File(
-                                    '${_eng.sharedFilesDir}/$name',
-                                  ).writeAsString(bodyCtrl.text);
-                                  if (ctx.mounted) Navigator.of(ctx).pop();
-                                  if (mounted) setState(() {});
-                                },
-                                child: const Text('保存'),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
+                      onPressed: _promptCreateInboxText,
                       icon: const Icon(Icons.note_add_outlined, size: 18),
                       label: const Text('新建文本'),
                     ),
@@ -825,37 +854,33 @@ class _PulseDeskHomeShellState extends State<PulseDeskHomeShell> {
             ),
           )
         else
-          for (final entity in files)
+          for (final item in files)
             Card(
               margin: const EdgeInsets.only(bottom: 8),
               child: ListTile(
                 leading: Icon(
-                  entity is Directory
-                      ? Icons.folder
-                      : Icons.insert_drive_file_outlined,
+                  item.isDir ? Icons.folder : Icons.insert_drive_file_outlined,
                   color: const Color(0xFF14B8A6),
                 ),
-                title: Text(
-                  entity.uri.pathSegments.where((s) => s.isNotEmpty).last,
-                ),
+                title: Text(item.name),
                 subtitle: Text(
-                  entity is File
-                      ? '${(entity.lengthSync() / 1024).toStringAsFixed(1)} KB'
-                      : '文件夹',
+                  item.isDir
+                      ? '文件夹'
+                      : '${(item.sizeBytes / 1024).toStringAsFixed(1)} KB',
                 ),
-                onTap: entity is File
+                onTap: !item.isDir
                     ? () async {
+                        if (item.sizeBytes > 256 * 1024) {
+                          _toast('文件较大 (${(item.sizeBytes / 1024).toStringAsFixed(0)} KB)，请通过远程文件管理收发');
+                          return;
+                        }
                         try {
-                          final txt = await entity.readAsString();
+                          final txt = await File(item.path).readAsString();
                           if (!mounted) return;
                           await showDialog<void>(
                             context: context,
                             builder: (ctx) => AlertDialog(
-                              title: Text(
-                                entity.uri.pathSegments
-                                    .where((s) => s.isNotEmpty)
-                                    .last,
-                              ),
+                              title: Text(item.name),
                               content: SingleChildScrollView(
                                 child: SelectableText(txt),
                               ),
@@ -881,10 +906,19 @@ class _PulseDeskHomeShellState extends State<PulseDeskHomeShell> {
                       }
                     : null,
                 trailing: IconButton(
-                  icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+                  icon: const Icon(
+                    Icons.delete_outline,
+                    color: Colors.redAccent,
+                  ),
                   onPressed: () async {
-                    await entity.delete(recursive: true);
-                    if (mounted) setState(() {});
+                    try {
+                      if (item.isDir) {
+                        await Directory(item.path).delete(recursive: true);
+                      } else {
+                        await File(item.path).delete();
+                      }
+                    } catch (_) {}
+                    await _eng.refreshInboxEntries();
                   },
                 ),
               ),

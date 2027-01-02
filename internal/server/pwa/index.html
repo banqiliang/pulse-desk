@@ -84,6 +84,22 @@
       white-space: nowrap !important;
     }
 
+    .offscreen-kb {
+      position: fixed !important;
+      top: 0 !important;
+      left: 0 !important;
+      width: 1px !important;
+      height: 1px !important;
+      min-block-size: 1px !important;
+      min-inline-size: 1px !important;
+      opacity: 0 !important;
+      pointer-events: none !important;
+      border: 0 !important;
+      padding: 0 !important;
+      margin: 0 !important;
+      z-index: -1 !important;
+    }
+
     button, input, select, textarea {
       font: inherit;
       color: inherit;
@@ -220,17 +236,31 @@
       padding-top: 16px;
       padding-left: max(16px, env(safe-area-inset-left, 0px));
       padding-right: max(16px, env(safe-area-inset-right, 0px));
-      padding-bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
+      padding-bottom: calc(5.75rem + env(safe-area-inset-bottom, 0px));
       display: flex;
       flex-direction: column;
       gap: 16px;
     }
 
     .card {
+      container-type: inline-size;
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: 16px;
+    }
+
+    .fav-form {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+
+    @container (inline-size > 30rem) {
+      .fav-form {
+        grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto;
+        align-items: center;
+      }
     }
 
     .card h2 {
@@ -373,6 +403,7 @@
     }
 
     .nav-btn {
+      min-block-size: 44px;
       background: transparent;
       border: 1px solid transparent;
       color: var(--text-muted);
@@ -430,7 +461,7 @@
       display: block;
       background: #070a0e;
       touch-action: none;
-      transform-origin: 0 0;
+      transform-origin: 50% 50%;
     }
 
     #virtual-cursor {
@@ -572,12 +603,12 @@
             <span>常用设备地址簿</span>
             <button type="button" id="btn-fav-refresh" class="btn-sm">刷新在线</button>
           </h2>
-          <form id="pwa-fav-form" style="display:flex;gap:8px;flex-wrap:wrap;">
-            <div style="flex:1;min-width:130px;">
+          <form id="pwa-fav-form" class="fav-form">
+            <div>
               <label for="pwa-fav-id" class="visually-hidden">收藏设备识别码</label>
               <input id="pwa-fav-id" type="text" inputmode="numeric" placeholder="识别码 123 456 789" required>
             </div>
-            <div style="flex:1;min-width:120px;">
+            <div>
               <label for="pwa-fav-alias" class="visually-hidden">备注名称</label>
               <input id="pwa-fav-alias" type="text" placeholder="备注 (如公司电脑)">
             </div>
@@ -626,6 +657,19 @@
           </div>
           <p id="host-share-hint" class="meta-note" style="margin-bottom:0;">未开启系统屏幕捕获时，默认共享安全状态画板与内存文件收发箱（支持双向互传文件）。</p>
         </div>
+
+        <div class="card" id="pwa-host-inbox-card" style="margin-top:14px;">
+          <h2>
+            <span>本机文件收发箱</span>
+            <span id="pwa-inbox-count" class="badge">1 个文件</span>
+          </h2>
+          <p class="meta-note" style="margin-top:0;">远端设备上传至本机的文件保存在此沙盒供一键下载，您也可放入本地文件供对方下载。</p>
+          <div class="field">
+            <label for="pwa-host-add-file">放入本地文件至共享收发箱</label>
+            <input id="pwa-host-add-file" type="file" multiple>
+          </div>
+          <ul id="pwa-host-inbox-list" class="fav-list" aria-label="收发箱文件"></ul>
+        </div>
       </section>
 
       <!-- TAB 3: INSTALL & DUAL-REGION -->
@@ -644,6 +688,14 @@
 
         <div class="card" style="margin-top:14px;">
           <h2>双服务端跨区路由状态</h2>
+          <fieldset style="border:0;padding:0;margin:0 0 10px 0;">
+            <legend class="meta-note" style="margin-bottom:6px;font-weight:600;">信令与中继节点策略</legend>
+            <div class="mode-grid">
+              <label class="radio-pill"><input type="radio" name="pwa-route-mode" value="auto" checked> 智能双区互通</label>
+              <label class="radio-pill"><input type="radio" name="pwa-route-mode" value="global"> 仅海外 Google</label>
+              <label class="radio-pill"><input type="radio" name="pwa-route-mode" value="cn"> 仅大陆 VPS</label>
+            </div>
+          </fieldset>
           <div id="pwa-route-info" class="meta-note">正在读取节点状态...</div>
         </div>
       </section>
@@ -658,7 +710,7 @@
 
   <!-- ======================== FULLSCREEN MOBILE SESSION ======================== -->
   <div id="session-view" class="hidden">
-    <header class="sess-top">
+    <div class="sess-top" role="toolbar" aria-label="远控会话状态栏">
       <div style="display:flex;align-items:center;gap:8px;min-inline-size:0;flex-wrap:wrap;">
         <strong id="sess-title" style="font-size:14px;">远程设备</strong>
         <span id="sess-node-pill" class="badge badge-ok">E2EE</span>
@@ -668,7 +720,7 @@
         <button type="button" id="btn-touch-mode" class="btn-sm" aria-label="切换触控模式">直点模式</button>
         <button type="button" id="btn-sess-close" class="btn-danger btn-sm">断开</button>
       </div>
-    </header>
+    </div>
 
     <div id="sess-stage" class="sess-stage">
       <canvas id="remote-canvas" width="1280" height="720" aria-label="远程画面"></canvas>
@@ -680,12 +732,12 @@
 
     <!-- Hidden mobile soft-keyboard capture input -->
     <label for="soft-kb-input" class="visually-hidden">远程键盘输入</label>
-    <input id="soft-kb-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" class="visually-hidden">
+    <input id="soft-kb-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" class="offscreen-kb">
 
     <!-- Shortcuts Bottom Sheet -->
     <section id="sheet-keys" class="sheet-overlay hidden" aria-label="远程快捷操作">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <strong>快捷按键 (电脑 / 安卓通用)</strong>
+        <strong id="sheet-keys-title">快捷按键 (电脑 / 安卓通用)</strong>
         <button type="button" class="btn-sm" data-close-sheet="sheet-keys">收起</button>
       </div>
       <div style="display:flex;gap:8px;margin-top:10px;">
@@ -694,20 +746,20 @@
         <button type="button" id="btn-send-text" class="btn-primary btn-sm">发送文字</button>
       </div>
       <div class="key-grid">
-        <button type="button" class="btn-sm" data-shortcut="android_back">◀ 安卓返回</button>
-        <button type="button" class="btn-sm" data-shortcut="android_home">● 安卓主页</button>
-        <button type="button" class="btn-sm" data-shortcut="android_recents">■ 最近任务</button>
-        <button type="button" class="btn-sm" data-shortcut="android_notifications">▼ 通知栏</button>
+        <button type="button" class="btn-sm" data-os-group="android" data-shortcut="android_back">◀ 安卓返回</button>
+        <button type="button" class="btn-sm" data-os-group="android" data-shortcut="android_home">● 安卓主页</button>
+        <button type="button" class="btn-sm" data-os-group="android" data-shortcut="android_recents">■ 最近任务</button>
+        <button type="button" class="btn-sm" data-os-group="android" data-shortcut="android_notifications">▼ 通知栏</button>
         <button type="button" class="btn-sm" data-key="Escape">Esc</button>
         <button type="button" class="btn-sm" data-key="Tab">Tab</button>
         <button type="button" class="btn-sm" data-key="Enter">回车 Enter</button>
         <button type="button" class="btn-sm" data-key="Backspace">退格</button>
-        <button type="button" class="btn-sm" data-shortcut="show_desktop">显示桌面</button>
-        <button type="button" class="btn-sm" data-shortcut="alt_tab">Alt+Tab</button>
+        <button type="button" class="btn-sm" data-os-group="pc" data-shortcut="show_desktop">显示桌面</button>
+        <button type="button" class="btn-sm" data-os-group="pc" data-shortcut="alt_tab">Alt+Tab</button>
         <button type="button" class="btn-sm" data-shortcut="ctrl_c">Ctrl+C</button>
         <button type="button" class="btn-sm" data-shortcut="ctrl_v">Ctrl+V</button>
-        <button type="button" class="btn-sm" data-shortcut="task_mgr">任务管理器</button>
-        <button type="button" class="btn-sm" data-shortcut="ctrl_alt_del">Ctrl+Alt+Del</button>
+        <button type="button" class="btn-sm" data-os-group="pc" data-shortcut="task_mgr">任务管理器</button>
+        <button type="button" class="btn-sm" data-os-group="pc" data-shortcut="ctrl_alt_del">Ctrl+Alt+Del</button>
         <button type="button" class="btn-sm" data-wheel="-240">▲ 向上滚动</button>
         <button type="button" class="btn-sm" data-wheel="240">▼ 向下滚动</button>
       </div>
@@ -747,14 +799,14 @@
       </form>
     </section>
 
-    <footer class="sess-bottom">
+    <div class="sess-bottom" role="toolbar" aria-label="远控会话工具栏">
       <button type="button" id="btn-open-kb" class="btn-sm">键盘</button>
       <button type="button" id="btn-right-click" class="btn-sm">右键</button>
       <button type="button" id="btn-sheet-keys" class="btn-sm">快捷键</button>
       <button type="button" id="btn-sheet-files" class="btn-sm">文件</button>
       <button type="button" id="btn-sheet-term" class="btn-sm">终端</button>
       <button type="button" id="btn-reset-zoom" class="btn-sm">复位</button>
-    </footer>
+    </div>
   </div>
 
   <div id="pwa-toast" class="toast hidden" role="status" aria-live="polite"></div>

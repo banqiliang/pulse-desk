@@ -13,6 +13,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 
 class PulseDeskAccessibilityService : AccessibilityService() {
     companion object {
@@ -26,10 +27,10 @@ class PulseDeskAccessibilityService : AccessibilityService() {
     private var pointerDown = false
     private var downX = 0f
     private var downY = 0f
-    private var lastMoveX = 0f
-    private var lastMoveY = 0f
     private var downButton = "left"
     private var downAtMs = 0L
+    private var maxDragDist = 0.0
+    private val gesturePoints = ArrayList<Pair<Float, Float>>(32)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -37,7 +38,7 @@ class PulseDeskAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Event stream kept minimal; used only so findFocus works reliably across windows.
+        // Event stream kept minimal; enables reliable cross-window findFocus.
     }
 
     override fun onInterrupt() {}
@@ -59,7 +60,7 @@ class PulseDeskAccessibilityService : AccessibilityService() {
     fun getScreenSize(): Pair<Int, Int> {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            val bounds = wm.maximumWindowMetrics.bounds
             return Pair(max(320, bounds.width()), max(320, bounds.height()))
         }
         val dm = DisplayMetrics()
@@ -94,12 +95,15 @@ class PulseDeskAccessibilityService : AccessibilityService() {
         dispatchGesture(gesture, null, null)
     }
 
-    private fun dispatchSwipe(x0: Float, y0: Float, x1: Float, y1: Float, durationMs: Long) {
+    private fun dispatchPathSwipe(points: List<Pair<Float, Float>>, durationMs: Long) {
+        if (points.size < 2) return
         val path = Path().apply {
-            moveTo(x0, y0)
-            lineTo(x1, y1)
+            moveTo(points[0].first, points[0].second)
+            for (i in 1 until points.size) {
+                lineTo(points[i].first, points[i].second)
+            }
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(60L, 900L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(60L, 950L))
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         dispatchGesture(gesture, null, null)
     }
@@ -109,6 +113,7 @@ class PulseDeskAccessibilityService : AccessibilityService() {
         when (op) {
             "click" -> {
                 pointerDown = false
+                gesturePoints.clear()
                 if (button == "right") {
                     dispatchTap(x, y, 560L)
                 } else {
@@ -117,35 +122,53 @@ class PulseDeskAccessibilityService : AccessibilityService() {
             }
             "dblclick" -> {
                 pointerDown = false
+                gesturePoints.clear()
                 dispatchDoubleTap(x, y)
             }
             "down" -> {
                 pointerDown = true
                 downX = x
                 downY = y
-                lastMoveX = x
-                lastMoveY = y
                 downButton = button
                 downAtMs = System.currentTimeMillis()
+                maxDragDist = 0.0
+                gesturePoints.clear()
+                gesturePoints.add(Pair(x, y))
             }
             "move" -> {
                 if (pointerDown) {
-                    lastMoveX = x
-                    lastMoveY = y
+                    val dFromStart = hypot((x - downX).toDouble(), (y - downY).toDouble())
+                    if (dFromStart > maxDragDist) {
+                        maxDragDist = dFromStart
+                    }
+                    val last = gesturePoints.lastOrNull()
+                    if (last == null || hypot((x - last.first).toDouble(), (y - last.second).toDouble()) >= 10.0) {
+                        if (gesturePoints.size < 28) {
+                            gesturePoints.add(Pair(x, y))
+                        } else {
+                            gesturePoints[gesturePoints.lastIndex] = Pair(x, y)
+                        }
+                    }
                 }
             }
             "up" -> {
                 if (!pointerDown) return
                 pointerDown = false
-                val dist = hypot((x - downX).toDouble(), (y - downY).toDouble())
+                val endDist = hypot((x - downX).toDouble(), (y - downY).toDouble())
+                val totalDist = max(maxDragDist, endDist)
                 val heldMs = (System.currentTimeMillis() - downAtMs).coerceAtLeast(45L)
-                if (dist > 14.0) {
-                    dispatchSwipe(downX, downY, x, y, heldMs.coerceIn(140L, 650L))
+                if (totalDist > 14.0) {
+                    val last = gesturePoints.lastOrNull()
+                    if (last == null || last.first != x || last.second != y) {
+                        gesturePoints.add(Pair(x, y))
+                    }
+                    dispatchPathSwipe(ArrayList(gesturePoints), heldMs.coerceIn(140L, 700L))
                 } else if (downButton == "right" || heldMs >= 500L) {
                     dispatchTap(x, y, 560L)
                 } else {
                     dispatchTap(x, y, 48L)
                 }
+                gesturePoints.clear()
             }
             "wheel" -> {
                 val (_, screenH) = getScreenSize()
@@ -153,15 +176,13 @@ class PulseDeskAccessibilityService : AccessibilityService() {
                 val startY: Float
                 val endY: Float
                 if (deltaY >= 0) {
-                    // Scroll content down -> finger swipes upward
                     startY = (y + span * 0.5f).coerceIn(10f, (screenH - 10).toFloat())
                     endY = (y - span * 0.5f).coerceIn(10f, (screenH - 10).toFloat())
                 } else {
-                    // Scroll content up -> finger swipes downward
                     startY = (y - span * 0.5f).coerceIn(10f, (screenH - 10).toFloat())
                     endY = (y + span * 0.5f).coerceIn(10f, (screenH - 10).toFloat())
                 }
-                dispatchSwipe(x, startY, x, endY, 170L)
+                dispatchPathSwipe(listOf(Pair(x, startY), Pair(x, endY)), 170L)
             }
         }
     }
@@ -187,19 +208,30 @@ class PulseDeskAccessibilityService : AccessibilityService() {
     }
 
     private fun findFocusedEditableNode(): AccessibilityNodeInfo? {
+        // Cross-window focus search (dialogs, split-screen, IME targets)
+        val crossWindowFocus = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (crossWindowFocus != null && crossWindowFocus.isEditable) {
+            return crossWindowFocus
+        }
         val root = rootInActiveWindow ?: return null
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused != null && focused.isEditable) {
             return focused
         }
-        return findFirstEditableRecursive(root)
+        return findEditableRecursive(root, requireFocused = true)
+            ?: findEditableRecursive(root, requireFocused = false)
     }
 
-    private fun findFirstEditableRecursive(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+    private fun findEditableRecursive(
+        node: AccessibilityNodeInfo?,
+        requireFocused: Boolean,
+    ): AccessibilityNodeInfo? {
         if (node == null) return null
-        if (node.isEditable && node.isFocused) return node
+        if (node.isEditable && node.isVisibleToUser && (!requireFocused || node.isFocused)) {
+            return node
+        }
         for (i in 0 until node.childCount) {
-            val found = findFirstEditableRecursive(node.getChild(i))
+            val found = findEditableRecursive(node.getChild(i), requireFocused)
             if (found != null) return found
         }
         return null
@@ -242,29 +274,70 @@ class PulseDeskAccessibilityService : AccessibilityService() {
         return node.text?.toString() ?: ""
     }
 
+    private fun setNodeTextAndCursor(node: AccessibilityNodeInfo, nextText: String, cursorIndex: Int) {
+        val setArgs = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                nextText
+            )
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+        val clamped = cursorIndex.coerceIn(0, nextText.length)
+        val selArgs = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, clamped)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, clamped)
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+    }
+
     private fun appendTextToFocusedInput(addition: String) {
         val node = findFocusedEditableNode() ?: return
         val existing = currentEditableText(node)
-        val args = Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                existing + addition
-            )
+        val rawStart = node.textSelectionStart
+        val rawEnd = node.textSelectionEnd
+        if (rawStart >= 0 && rawEnd >= 0 && rawStart <= existing.length && rawEnd <= existing.length) {
+            val s = min(rawStart, rawEnd)
+            val e = max(rawStart, rawEnd)
+            val next = existing.substring(0, s) + addition + existing.substring(e)
+            setNodeTextAndCursor(node, next, s + addition.length)
+        } else {
+            val next = existing + addition
+            setNodeTextAndCursor(node, next, next.length)
         }
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
     private fun backspaceFocusedInput() {
         val node = findFocusedEditableNode() ?: return
         val existing = currentEditableText(node)
         if (existing.isEmpty()) return
-        val next = existing.substring(0, existing.length - 1)
-        val args = Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                next
-            )
+
+        val rawStart = node.textSelectionStart
+        val rawEnd = node.textSelectionEnd
+        if (rawStart >= 0 && rawEnd >= 0 && rawStart <= existing.length && rawEnd <= existing.length) {
+            val s = min(rawStart, rawEnd)
+            val e = max(rawStart, rawEnd)
+            if (s < e) {
+                val next = existing.substring(0, s) + existing.substring(e)
+                setNodeTextAndCursor(node, next, s)
+                return
+            }
+            if (s == 0) return
+            val prev = try {
+                Character.offsetByCodePoints(existing, s, -1)
+            } catch (_: IndexOutOfBoundsException) {
+                max(0, s - 1)
+            }
+            val next = existing.substring(0, prev) + existing.substring(s)
+            setNodeTextAndCursor(node, next, prev)
+            return
         }
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        val prev = try {
+            Character.offsetByCodePoints(existing, existing.length, -1)
+        } catch (_: IndexOutOfBoundsException) {
+            max(0, existing.length - 1)
+        }
+        val next = existing.substring(0, prev)
+        setNodeTextAndCursor(node, next, prev)
     }
 }

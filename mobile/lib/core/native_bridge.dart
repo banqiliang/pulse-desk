@@ -62,12 +62,22 @@ class NativeBridge {
   );
 
   final String? overrideStorageDir;
+  final bool recordEvents;
   bool headlessCaptureSimulated = false;
   final List<Map<String, dynamic>> recordedEvents = <Map<String, dynamic>>[];
 
-  NativeBridge({this.overrideStorageDir});
+  NativeBridge({this.overrideStorageDir, bool? recordEvents})
+    : recordEvents = recordEvents ?? !(Platform.isAndroid || Platform.isIOS);
 
   bool get _isMobilePlatform => Platform.isAndroid || Platform.isIOS;
+
+  void _recordEvent(Map<String, dynamic> event) {
+    if (!recordEvents) return;
+    if (recordedEvents.length >= 256) {
+      recordedEvents.removeAt(0);
+    }
+    recordedEvents.add(event);
+  }
 
   Future<String> _fallbackStorageDir() async {
     if (overrideStorageDir != null && overrideStorageDir!.isNotEmpty) {
@@ -201,7 +211,7 @@ class NativeBridge {
       'button': button,
       'deltaY': deltaY,
     };
-    recordedEvents.add({'kind': 'touch', ...args});
+    _recordEvent({'kind': 'touch', ...args});
     if (_isMobilePlatform) {
       try {
         await _channel.invokeMethod<void>('injectTouch', args);
@@ -215,7 +225,7 @@ class NativeBridge {
     required String text,
   }) async {
     final args = <String, dynamic>{'op': op, 'key': key, 'text': text};
-    recordedEvents.add({'kind': 'key', ...args});
+    _recordEvent({'kind': 'key', ...args});
     if (_isMobilePlatform) {
       try {
         await _channel.invokeMethod<void>('injectKey', args);
@@ -224,7 +234,7 @@ class NativeBridge {
   }
 
   Future<void> injectShortcut(String action) async {
-    recordedEvents.add({'kind': 'shortcut', 'action': action});
+    _recordEvent({'kind': 'shortcut', 'action': action});
     if (_isMobilePlatform) {
       try {
         await _channel.invokeMethod<void>('injectShortcut', {'action': action});
@@ -233,7 +243,7 @@ class NativeBridge {
   }
 
   Future<bool> setClipboard(String text) async {
-    recordedEvents.add({'kind': 'clipboard', 'text': text});
+    _recordEvent({'kind': 'clipboard', 'text': text});
     try {
       await Clipboard.setData(ClipboardData(text: text));
       return true;

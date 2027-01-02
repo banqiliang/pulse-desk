@@ -29,6 +29,7 @@ type ControllerSession struct {
 	lastDesktopStatus *protocol.SessionEnvelope
 	handlerMu         sync.RWMutex
 	closeOnce         sync.Once
+	stopCh            chan struct{}
 	closedReason      string
 	closed            bool
 }
@@ -76,6 +77,9 @@ func (cs *ControllerSession) ListTunnels() []TunnelInfo {
 
 func (cs *ControllerSession) Close(reason string, notifyPeer bool) {
 	cs.closeOnce.Do(func() {
+		if cs.stopCh != nil {
+			close(cs.stopCh)
+		}
 		if notifyPeer {
 			_ = cs.econn.WriteJSON(protocol.SessionEnvelope{Type: "session.bye", Payload: map[string]any{}})
 		}
@@ -90,6 +94,22 @@ func (cs *ControllerSession) Close(reason string, notifyPeer bool) {
 			go cb(reason)
 		}
 	})
+}
+
+func (cs *ControllerSession) pingLoop() {
+	t := time.NewTicker(20 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-cs.stopCh:
+			return
+		case <-t.C:
+			_ = cs.econn.WriteJSON(protocol.SessionEnvelope{
+				Type:    "ping",
+				Payload: map[string]any{"ts": time.Now().UnixMilli()},
+			})
+		}
+	}
 }
 
 func (cs *ControllerSession) readLoop() {
@@ -338,6 +358,7 @@ func (cm *ControllerManager) Connect(targetID, password, mode string, forceRelay
 		ViaNode:   ep.Node,
 		HostInfo:  authEnv.Payload,
 		econn:     econn,
+		stopCh:    make(chan struct{}),
 	}
 	cs.tunnels = NewTunnelController(
 		func(msg protocol.SessionEnvelope) error {
@@ -364,6 +385,7 @@ func (cm *ControllerManager) Connect(targetID, password, mode string, forceRelay
 	cm.mu.Unlock()
 	cm.cfgStore.RecordRecent(nid, mode, transport, time.Now().UnixMilli())
 
+	go cs.pingLoop()
 	go func() {
 		cs.readLoop()
 		cm.mu.Lock()

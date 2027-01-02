@@ -1,10 +1,12 @@
 package io.pulsedesk.pulsedesk_mobile
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.provider.Settings
@@ -19,9 +21,11 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL_NAME = "io.pulsedesk.mobile/native"
         private const val REQ_MEDIA_PROJECTION = 21117
+        private const val REQ_POST_NOTIFICATIONS = 21118
     }
 
     private var pendingCaptureResult: MethodChannel.Result? = null
+    private var askedNotificationPermission = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -54,28 +58,26 @@ class MainActivity : FlutterActivity() {
                         } else if (pendingCaptureResult != null) {
                             result.success(false)
                         } else {
-                            try {
-                                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
-                                    as MediaProjectionManager
-                                pendingCaptureResult = result
-                                @Suppress("DEPRECATION")
-                                startActivityForResult(
-                                    mpm.createScreenCaptureIntent(),
-                                    REQ_MEDIA_PROJECTION
+                            pendingCaptureResult = result
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !askedNotificationPermission &&
+                                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                askedNotificationPermission = true
+                                requestPermissions(
+                                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                    REQ_POST_NOTIFICATIONS
                                 )
-                            } catch (_: Throwable) {
-                                pendingCaptureResult = null
-                                result.success(false)
+                            } else {
+                                launchMediaProjectionPrompt()
                             }
                         }
                     }
 
                     "stopScreenCapture" -> {
-                        val stopIntent = Intent(this, ScreenCaptureService::class.java).apply {
-                            action = ScreenCaptureService.ACTION_STOP
-                        }
                         try {
-                            startService(stopIntent)
+                            stopService(Intent(this, ScreenCaptureService::class.java))
                         } catch (_: Throwable) {
                         }
                         result.success(null)
@@ -94,17 +96,20 @@ class MainActivity : FlutterActivity() {
 
                     "captureFrameJpeg" -> {
                         val q = call.argument<Int>("quality") ?: 65
-                        val frame = ScreenCaptureService.grabLatestFrame(q)
-                        if (frame != null && frame.bytes.isNotEmpty()) {
-                            result.success(
-                                mapOf(
-                                    "bytes" to frame.bytes,
-                                    "width" to frame.width,
-                                    "height" to frame.height,
-                                )
-                            )
-                        } else {
-                            result.success(null)
+                        ScreenCaptureService.grabLatestFrameAsync(q) { frame ->
+                            runOnUiThread {
+                                if (frame != null && frame.bytes.isNotEmpty()) {
+                                    result.success(
+                                        mapOf(
+                                            "bytes" to frame.bytes,
+                                            "width" to frame.width,
+                                            "height" to frame.height,
+                                        )
+                                    )
+                                } else {
+                                    result.success(null)
+                                }
+                            }
                         }
                     }
 
@@ -148,6 +153,29 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun launchMediaProjectionPrompt() {
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        } catch (_: Throwable) {
+            val cb = pendingCaptureResult
+            pendingCaptureResult = null
+            cb?.success(false)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_POST_NOTIFICATIONS && pendingCaptureResult != null) {
+            launchMediaProjectionPrompt()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -201,7 +229,7 @@ class MainActivity : FlutterActivity() {
         PulseDeskAccessibilityService.instance?.let { return it.getScreenSize() }
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            val bounds = wm.maximumWindowMetrics.bounds
             return Pair(max(320, bounds.width()), max(320, bounds.height()))
         }
         val dm = DisplayMetrics()

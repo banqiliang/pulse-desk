@@ -485,6 +485,8 @@
       ws,
     };
     state.tunnels = [];
+    state.downloads = {};
+    state.uploadWaiters = {};
     state.fsPath = "/";
     state.fsEntries = [];
     state.frameCount = 0;
@@ -509,11 +511,20 @@
       hideCanvasStatus();
     }
 
+    const hostOS = String(res.hostInfo?.os || "").toLowerCase();
+    document.querySelectorAll("[data-action^='android_']").forEach((btn) => {
+      btn.style.display = (!hostOS || hostOS === "android") ? "" : "none";
+    });
+    document.querySelectorAll("[data-action='ctrl_alt_del'], [data-action='task_mgr'], [data-action='win_r']").forEach((btn) => {
+      btn.style.display = hostOS === "android" ? "none" : "";
+    });
+
     $("cockpit-view").classList.add("hidden");
     $("session-view").classList.remove("hidden");
     $("sess-peer-label").textContent = `${formatID(res.targetId)} · ${res.hostInfo?.hostname || "远程设备"}`;
     $("transport-badge").textContent = transportLabel(res.transport, res.viaNode);
     $("opt-lock-input").checked = Boolean(res.hostInfo?.viewOnly);
+    requestAnimationFrame(fitCanvasToStage);
 
     ws.addEventListener("message", async (ev) => {
       if (typeof ev.data === "string") {
@@ -551,6 +562,8 @@
     const s = state.session;
     state.session = null;
     state.pendingFrame = null;
+    state.downloads = {};
+    state.uploadWaiters = {};
     hideCanvasStatus();
     if (s && s.ws) {
       try { s.ws.close(); } catch (_) {}
@@ -579,6 +592,23 @@
   const canvas = $("remote-canvas");
   const ctx = canvas.getContext("2d");
 
+  function fitCanvasToStage() {
+    const st = $("canvas-stage");
+    if (!st || canvas.classList.contains("actual-size")) {
+      canvas.style.width = "";
+      canvas.style.height = "";
+      return;
+    }
+    const cw = Math.max(1, canvas.width || 1280);
+    const ch = Math.max(1, canvas.height || 720);
+    const sw = Math.max(120, st.clientWidth - 8);
+    const sh = Math.max(120, st.clientHeight - 8);
+    const scale = Math.min(sw / cw, sh / ch);
+    canvas.style.width = `${Math.max(1, Math.round(cw * scale))}px`;
+    canvas.style.height = `${Math.max(1, Math.round(ch * scale))}px`;
+  }
+  window.addEventListener("resize", fitCanvasToStage);
+
   function enqueueScreenFrame(bytes) {
     state.pendingFrame = bytes;
     if (!state.decodingFrame) {
@@ -605,27 +635,34 @@
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const w = dv.getUint16(4, true);
     const h = dv.getUint16(6, true);
+    const seq = dv.getUint32(8, true);
     const pLen = dv.getUint32(12, true);
     if (16 + pLen !== bytes.length) return;
 
     const mime = frameType === 0x02 ? "image/png" : "image/jpeg";
     const blob = new Blob([bytes.subarray(16)], { type: mime });
+    let bmp = null;
     try {
-      const bmp = await createImageBitmap(blob);
+      bmp = await createImageBitmap(blob);
+      if (!state.session) return;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
+        fitCanvasToStage();
       }
       state.lastWidth = w;
       state.lastHeight = h;
       ctx.drawImage(bmp, 0, 0);
-      bmp.close();
+      if (seq > 0) {
+        sendWS("desktop.ack", { seq });
+      }
 
       hideCanvasStatus();
       state.frameCount++;
       const now = Date.now();
       if (!state.gotFirstFrame) {
         state.gotFirstFrame = true;
+        fitCanvasToStage();
         $("stream-stats").textContent = `${w}×${h} · 实时`;
       } else if (now - state.lastFpsTick >= 1000) {
         const fps = ((state.frameCount * 1000) / (now - state.lastFpsTick)).toFixed(1);
@@ -633,7 +670,12 @@
         state.frameCount = 0;
         state.lastFpsTick = now;
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (bmp) {
+        try { bmp.close(); } catch (_) {}
+      }
+    }
   }
 
   function normCoords(e) {
@@ -678,14 +720,19 @@
   }, { passive: false });
 
   canvas.addEventListener("keydown", (e) => {
-    if (inputLocked()) return;
+    if (inputLocked() || e.isComposing || e.key === "Process") return;
     e.preventDefault();
     sendWS("input.key", { op: "down", key: e.key });
   });
   canvas.addEventListener("keyup", (e) => {
-    if (inputLocked()) return;
+    if (inputLocked() || e.isComposing || e.key === "Process") return;
     e.preventDefault();
     sendWS("input.key", { op: "up", key: e.key });
+  });
+  canvas.addEventListener("compositionend", (e) => {
+    if (!inputLocked() && e.data) {
+      sendWS("input.text", { text: e.data });
+    }
   });
 
   // Drag-and-drop file upload directly onto canvas
@@ -717,6 +764,7 @@
   });
   $("opt-actual-size").addEventListener("change", (e) => {
     canvas.classList.toggle("actual-size", e.target.checked);
+    fitCanvasToStage();
   });
   document.querySelectorAll("[data-action]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -823,8 +871,10 @@
         const a = document.createElement("a");
         a.href = url;
         a.download = p.name || dl.name || "download.bin";
+        document.body.appendChild(a);
         a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
         toast(`已下载 ${a.download}`);
         break;
       }
